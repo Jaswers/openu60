@@ -20,6 +20,11 @@
 //!   PUSHGW_CERT/KEY    TLS certificate chain and key (PEM)
 //!   PUSHGW_APNS_KEY    Apple .p8 key file (optional: without it only the watch link runs)
 //!   PUSHGW_KEY_ID, PUSHGW_TEAM_ID, PUSHGW_BUNDLE_ID
+//!   PUSHGW_FILES       directory served read-only at GET /files/<name> (optional)
+//!
+//! Files (`/files/<name>`): a plain download mirror, for places that cannot reach GitHub. It
+//! holds the signed router-update manifest with its files, and the installers. Nothing here
+//! needs to be trusted: routers check the manifest's signature and every file's SHA-256.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
@@ -73,6 +78,28 @@ struct Gateway {
     links: Mutex<HashMap<String, Arc<Mailbox>>>,
     watch_limits: Mutex<HashMap<std::net::IpAddr, (f64, Instant)>>,
     heartbeats: Mutex<HashMap<String, Heartbeat>>,
+    /// Directory behind `/files/`, if any.
+    files: Option<std::path::PathBuf>,
+}
+
+/// Largest file `/files/` hands out (it is read into memory).
+const MAX_FILE: u64 = 64 * 1024 * 1024;
+
+/// A name `/files/` may serve: one path component of plain characters, never hidden.
+fn file_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('.')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn content_type(name: &str) -> &'static str {
+    match name.rsplit('.').next() {
+        Some("json") => "application/json",
+        Some("sh" | "sig" | "txt") => "text/plain; charset=utf-8",
+        _ if name == "SHA256SUMS" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
 }
 
 /// Offline alerts: a router posts `/v1/heartbeat` (signed, "openu60-link") once a minute with
@@ -438,9 +465,45 @@ impl Gateway {
         }
     }
 
+    /// GET or HEAD `/files/<name>`.
+    async fn file(&self, name: &str, head: bool) -> Response<Full<Bytes>> {
+        let not_found = || reply(StatusCode::NOT_FOUND, json!({"error": "not found"}));
+        let Some(dir) = self.files.as_ref().filter(|_| file_name_ok(name)) else { return not_found() };
+        let path = dir.join(name);
+        // Regular files only, and nothing a symlink points at outside the directory.
+        let Ok(meta) = tokio::fs::symlink_metadata(&path).await else { return not_found() };
+        if !meta.is_file() || meta.len() > MAX_FILE {
+            return not_found();
+        }
+        let body = if head {
+            Bytes::new()
+        } else {
+            match tokio::fs::read(&path).await {
+                Ok(b) => Bytes::from(b),
+                Err(_) => return not_found(),
+            }
+        };
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", content_type(name))
+            .header("content-length", meta.len())
+            .header("cache-control", "no-cache")
+            .header("x-content-type-options", "nosniff")
+            .body(Full::new(body))
+            .unwrap()
+    }
+
     async fn handle(&self, req: Request<Incoming>, peer: SocketAddr) -> Response<Full<Bytes>> {
         if req.method() == Method::GET && req.uri().path() == "/healthz" {
-            return reply(StatusCode::OK, json!({"ok": true, "push": self.apns.is_some(), "link": true}));
+            return reply(
+                StatusCode::OK,
+                json!({"ok": true, "push": self.apns.is_some(), "link": true, "files": self.files.is_some()}),
+            );
+        }
+        if req.method() == Method::GET || req.method() == Method::HEAD {
+            if let Some(name) = req.uri().path().strip_prefix("/files/") {
+                return self.file(name, req.method() == Method::HEAD).await;
+            }
         }
         if req.method() == Method::POST {
             let path = req.uri().path().to_string();
@@ -537,6 +600,32 @@ fn tls_acceptor() -> TlsAcceptor {
     TlsAcceptor::from(Arc::new(config))
 }
 
+/// Longest one connection may last: enough for a 10 MB download at about 20 KB/s.
+const CONNECTION_MAX: Duration = Duration::from_secs(600);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_plain_single_names_are_served() {
+        for ok in ["manifest.json", "manifest.json.sig", "zte-agent-relay-b11", "wifi_uplink-b11.sh", "OpenU60-Installer-Windows-relay.exe", "SHA256SUMS"] {
+            assert!(file_name_ok(ok), "{ok}");
+        }
+        for bad in ["", ".", "..", ".env", "../etc/passwd", "a/b", "a\\b", "a b", "a%2e%2e", "名字", &"x".repeat(129)] {
+            assert!(!file_name_ok(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn content_types() {
+        assert_eq!(content_type("manifest.json"), "application/json");
+        assert_eq!(content_type("manifest.json.sig"), "text/plain; charset=utf-8");
+        assert_eq!(content_type("SHA256SUMS"), "text/plain; charset=utf-8");
+        assert_eq!(content_type("zte-agent-relay-b11"), "application/octet-stream");
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let apns = match std::env::var("PUSHGW_APNS_KEY").ok().filter(|p| !p.is_empty()) {
@@ -568,7 +657,11 @@ async fn main() {
         links: Mutex::new(HashMap::new()),
         watch_limits: Mutex::new(HashMap::new()),
         heartbeats: Mutex::new(HashMap::new()),
+        files: std::env::var("PUSHGW_FILES").ok().filter(|d| !d.is_empty()).map(Into::into),
     });
+    if let Some(dir) = gw.files.as_ref() {
+        log(format!("serving {} at /files/", dir.display()));
+    }
     tokio::spawn(Arc::clone(&gw).watch_heartbeats());
     // Local testing only: plain HTTP when explicitly asked and no certificate is given.
     let insecure = std::env::var("PUSHGW_CERT").is_err() && std::env::var("PUSHGW_INSECURE_HTTP").as_deref() == Ok("1");
@@ -592,10 +685,10 @@ async fn main() {
             match acceptor {
                 Some(acceptor) => {
                     let Ok(Ok(tls)) = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)).await else { return };
-                    let _ = tokio::time::timeout(Duration::from_secs(120), http.serve_connection(TokioIo::new(tls), service)).await;
+                    let _ = tokio::time::timeout(CONNECTION_MAX, http.serve_connection(TokioIo::new(tls), service)).await;
                 }
                 None => {
-                    let _ = tokio::time::timeout(Duration::from_secs(120), http.serve_connection(TokioIo::new(tcp), service)).await;
+                    let _ = tokio::time::timeout(CONNECTION_MAX, http.serve_connection(TokioIo::new(tcp), service)).await;
                 }
             }
         });

@@ -72,6 +72,11 @@ fn main() {
         return;
     }
     // Read-only modem check for support: prints both voice-unlock values and exits.
+    // Support: ask every update source and print what each one answers.
+    if std::env::args().nth(1).as_deref() == Some("update-check") {
+        update::print_check();
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("voice-unlock-status") {
         match voice_unlock::read_modem() {
             Ok(r) => println!(

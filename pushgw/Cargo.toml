@@ -5,7 +5,7 @@ edition = "2021"
 description = "Push gateway for OpenU60: routers sign push requests with their device key, the gateway holds the APNs key and forwards to Apple"
 
 [dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros", "signal", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros", "signal", "sync", "fs"] }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"

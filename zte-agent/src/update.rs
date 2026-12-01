@@ -10,6 +10,12 @@
 //! confirmed itself after two minutes (it confirms after 60 s of uptime), so a bad release
 //! cannot leave the router without an agent.
 //!
+//! Sources: every release is on GitHub, and a build may also name mirrors that carry the same
+//! files (OPENU60_UPDATE_MIRRORS, comma-separated https base URLs) for places where GitHub is
+//! slow or blocked. A check asks all of them at once and takes the newest correctly signed
+//! manifest; files are then fetched from whichever sources answered, quickest first. A mirror
+//! needs no trust: it can only serve the signed manifest and files with the listed SHA-256.
+//!
 //! Builds say which release line they follow at compile time: OPENU60_CHANNEL ("public" or
 //! "relay"; anything else, e.g. a developer's own build, never updates itself) and
 //! OPENU60_BUILD (a number that only grows).
@@ -26,10 +32,35 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-const MANIFEST_URL: &str = match option_env!("OPENU60_UPDATE_URL") {
-    Some(u) => u,
-    None => "https://github.com/Yakultt-t/openu60/releases/download/router-update/manifest.json",
-};
+/// Where every release is published.
+const GITHUB_BASE: &str = "https://github.com/Yakultt-t/openu60/releases/download/router-update";
+/// A test build is pointed at one server (plain http allowed) and uses nothing else.
+const TEST_URL: Option<&str> = option_env!("OPENU60_UPDATE_URL");
+
+/// Base URLs to look for releases at: the build's mirrors first, GitHub last.
+pub fn sources() -> Vec<String> {
+    sources_from(TEST_URL, option_env!("OPENU60_UPDATE_MIRRORS"))
+}
+
+fn sources_from(test_url: Option<&str>, mirrors: Option<&str>) -> Vec<String> {
+    if let Some(u) = test_url {
+        return vec![u.trim_end_matches("/manifest.json").trim_end_matches('/').to_string()];
+    }
+    let mut out: Vec<String> = Vec::new();
+    for m in mirrors.unwrap_or("").split(',').map(|m| m.trim().trim_end_matches('/')) {
+        if m.starts_with("https://") && m.len() > "https://".len() && !out.iter().any(|o| o == m) {
+            out.push(m.to_string());
+        }
+    }
+    if !out.iter().any(|o| o == GITHUB_BASE) {
+        out.push(GITHUB_BASE.to_string());
+    }
+    out
+}
+
+fn http_allowed() -> bool {
+    TEST_URL.is_some_and(|u| u.starts_with("http://"))
+}
 /// Ed25519 public key of the release signing key (the private half never leaves the
 /// maintainer's machine).
 const PUBLIC_KEY_HEX: &str = "25e01f9701de4c7031122fa4981555a5c8fc184b477bafeb7a836f31cc76004f";
@@ -91,6 +122,9 @@ struct State {
     checked_at: u64,
     #[serde(skip)]
     latest: Option<Manifest>,
+    /// Sources that served `latest`, quickest first.
+    #[serde(skip)]
+    latest_from: Vec<String>,
 }
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State { state: "idle".into(), ..Default::default() }));
@@ -103,27 +137,115 @@ pub fn supported() -> bool {
     CHANNEL == "public" || CHANNEL == "relay"
 }
 
-fn http() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_global(Some(Duration::from_secs(600)))
-        .build()
-        .into()
+fn http(connect: Duration, whole: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder().timeout_connect(Some(connect)).timeout_global(Some(whole)).build().into()
 }
 
 fn fetch_small(url: &str) -> Result<Vec<u8>, String> {
-    let mut r = http().get(url).call().map_err(|e| format!("{url}: {e}"))?;
+    let agent = http(Duration::from_secs(10), Duration::from_secs(20));
+    let mut r = agent.get(url).call().map_err(|e| format!("{url}: {e}"))?;
     let mut buf = Vec::new();
     r.body_mut().as_reader().take(1024 * 1024).read_to_end(&mut buf).map_err(|e| format!("{url}: {e}"))?;
     Ok(buf)
 }
 
-/// Downloads and checks the signed manifest.
-pub fn fetch_manifest() -> Result<Manifest, String> {
-    let body = fetch_small(MANIFEST_URL)?;
-    let sig_b64 = fetch_small(&format!("{MANIFEST_URL}.sig"))?;
-    verify(&body, &sig_b64)?;
-    serde_json::from_slice(&body).map_err(|e| format!("manifest: {e}"))
+/// Downloads and checks the signed manifest from one source.
+fn fetch_manifest_from(base: &str) -> Result<Manifest, String> {
+    let url = format!("{base}/manifest.json");
+    let body = fetch_small(&url)?;
+    let sig_b64 = fetch_small(&format!("{url}.sig"))?;
+    verify(&body, &sig_b64).map_err(|e| format!("{url}: {e}"))?;
+    serde_json::from_slice(&body).map_err(|e| format!("{url}: manifest: {e}"))
+}
+
+/// One source's answer to a check, in the order the answers came in.
+pub struct SourceResult {
+    pub base: String,
+    pub result: Result<Manifest, String>,
+    pub ms: u128,
+}
+
+/// Once one source has given a valid manifest, how long the slower ones still get.
+const CHECK_GRACE: Duration = Duration::from_secs(6);
+
+/// Asks every source at once. Returns when all have answered, or `CHECK_GRACE` after the
+/// first good answer: a blocked source then cannot hold the check up for its full timeout.
+pub fn ask_sources(bases: &[String]) -> Vec<SourceResult> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let started = std::time::Instant::now();
+    for base in bases.iter().cloned() {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let result = fetch_manifest_from(&base);
+            let _ = tx.send(SourceResult { base, result, ms: started.elapsed().as_millis() });
+        });
+    }
+    drop(tx);
+    let mut out: Vec<SourceResult> = Vec::new();
+    let mut deadline: Option<std::time::Instant> = None;
+    while out.len() < bases.len() {
+        let got = match deadline {
+            Some(d) => rx.recv_timeout(d.saturating_duration_since(std::time::Instant::now())).ok(),
+            None => rx.recv().ok(),
+        };
+        let Some(r) = got else { break };
+        if r.result.is_ok() && deadline.is_none() {
+            deadline = Some(std::time::Instant::now() + CHECK_GRACE);
+        }
+        out.push(r);
+    }
+    out
+}
+
+/// The newest manifest among the answers and the sources that served that build, quickest
+/// first. A mirror that lags behind is simply not used for this release.
+fn newest(results: &[SourceResult]) -> Result<(Manifest, Vec<String>), String> {
+    let best = results.iter().filter_map(|r| r.result.as_ref().ok()).max_by_key(|m| m.build);
+    let Some(best) = best else {
+        let errors: Vec<String> = results.iter().filter_map(|r| r.result.as_ref().err().cloned()).collect();
+        return Err(if errors.is_empty() { "no update server answered".into() } else { errors.join("; ") });
+    };
+    let from = results
+        .iter()
+        .filter(|r| r.result.as_ref().is_ok_and(|m| m.build == best.build))
+        .map(|r| r.base.clone())
+        .collect();
+    Ok((best.clone(), from))
+}
+
+/// Downloads and checks the signed manifest: the newest one any source has.
+pub fn fetch_manifest() -> Result<(Manifest, Vec<String>), String> {
+    let results = ask_sources(&sources());
+    for r in &results {
+        match &r.result {
+            Ok(m) => eprintln!("[update] {} has build {} ({} ms)", r.base, m.build, r.ms),
+            Err(e) => eprintln!("[update] {e} ({} ms)", r.ms),
+        }
+    }
+    newest(&results)
+}
+
+/// Addresses to try for one file: the sources that served the manifest (quickest first), the
+/// remaining sources, then the address in the manifest itself.
+fn candidates(f: &FileEntry, preferred: &[String], all: &[String]) -> Vec<String> {
+    let name = f.url.rsplit('/').next().unwrap_or("");
+    // Only a plain file name can be looked up elsewhere; an address with a query stays as it is.
+    let plain = !name.is_empty()
+        && !f.url.contains(['?', '#'])
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    let mut out: Vec<String> = Vec::new();
+    if plain {
+        for base in preferred.iter().chain(all.iter()) {
+            let url = format!("{base}/{name}");
+            if !out.contains(&url) {
+                out.push(url);
+            }
+        }
+    }
+    if !out.contains(&f.url) {
+        out.push(f.url.clone());
+    }
+    out
 }
 
 fn verify(body: &[u8], sig_b64: &[u8]) -> Result<(), String> {
@@ -143,7 +265,7 @@ fn files_for(m: &Manifest) -> Result<Vec<FileEntry>, String> {
             return Err(format!("unexpected file {}", f.name));
         }
         // Plain http only for a test build pointed at a local server.
-        let scheme_ok = f.url.starts_with("https://") || (MANIFEST_URL.starts_with("http://") && f.url.starts_with("http://"));
+        let scheme_ok = f.url.starts_with("https://") || (http_allowed() && f.url.starts_with("http://"));
         if !scheme_ok || f.sha256.len() != 64 {
             return Err(format!("bad entry for {}", f.name));
         }
@@ -191,8 +313,35 @@ pub fn status() -> (u16, Value) {
         "error": s.error,
         "checked_at": s.checked_at,
         "latest": latest,
+        "latest_from": s.latest_from,
         "last_result": last.map(|l| json!({"build": l.build, "ok": l.ok, "at": l.at, "message": l.message})),
     }}))
+}
+
+/// `zte-agent update-check`: what each update source answers, for support.
+pub fn print_check() {
+    println!("this build: channel {CHANNEL}, build {}, version {}", build(), version());
+    let results = ask_sources(&sources());
+    for r in &results {
+        match &r.result {
+            Ok(m) => println!("ok    {} -> build {} ({}) in {} ms", r.base, m.build, m.version, r.ms),
+            Err(e) => println!("fail  {e} ({} ms)", r.ms),
+        }
+    }
+    for base in sources().iter().filter(|b| !results.iter().any(|r| &r.base == *b)) {
+        println!("slow  {base}: no answer yet when the check ended");
+    }
+    match newest(&results) {
+        Ok((m, from)) => {
+            println!("newest: build {} ({}), from {}", m.build, m.version, from.join(", "));
+            if let Ok(files) = files_for(&m) {
+                for f in &files {
+                    println!("  {} <- {}", f.name, candidates(f, &from, &sources()).join(" | "));
+                }
+            }
+        }
+        Err(e) => println!("no usable manifest: {e}"),
+    }
 }
 
 pub fn check() -> (u16, Value) {
@@ -214,7 +363,10 @@ pub fn check() -> (u16, Value) {
         s.state = "idle".into();
         s.checked_at = now();
         match r {
-            Ok(m) => s.latest = Some(m),
+            Ok((m, from)) => {
+                s.latest = Some(m);
+                s.latest_from = from;
+            }
             Err(e) => {
                 eprintln!("[update] check failed: {e}");
                 s.error = e;
@@ -228,7 +380,7 @@ pub fn apply() -> (u16, Value) {
     if !supported() {
         return (400, json!({"ok": false, "error": "this build does not update itself"}));
     }
-    let manifest = {
+    let (manifest, from) = {
         let mut s = STATE.lock().unwrap();
         if matches!(s.state.as_str(), "downloading" | "installing" | "restarting") {
             drop(s);
@@ -244,10 +396,10 @@ pub fn apply() -> (u16, Value) {
         s.error.clear();
         s.done = 0;
         s.total = 0;
-        m
+        (m, s.latest_from.clone())
     };
     crate::system::spawn_named("update-apply", move || {
-        if let Err(e) = run(&manifest) {
+        if let Err(e) = run(&manifest, &from) {
             eprintln!("[update] failed: {e}");
             let mut s = STATE.lock().unwrap();
             s.state = "failed".into();
@@ -263,15 +415,33 @@ fn set_progress(done: u64, total: u64) {
     s.total = total;
 }
 
-fn download(f: &FileEntry, to: &Path, base: u64, total: u64) -> Result<(), String> {
-    let mut r = http().get(&f.url).call().map_err(|e| format!("{}: {e}", f.name))?;
+/// Fetches one file, trying each address in turn. All but the last get a shorter time limit,
+/// so a source that connects but crawls gives way to the next one.
+fn download(f: &FileEntry, urls: &[String], to: &Path, base: u64, total: u64) -> Result<(), String> {
+    let mut last = format!("{}: no address to download from", f.name);
+    for (i, url) in urls.iter().enumerate() {
+        let limit = Duration::from_secs(if i + 1 < urls.len() { 240 } else { 600 });
+        match download_from(f, url, limit, to, base, total) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                eprintln!("[update] {e}");
+                set_progress(base, total);
+                last = e;
+            }
+        }
+    }
+    Err(last)
+}
+
+fn download_from(f: &FileEntry, url: &str, limit: Duration, to: &Path, base: u64, total: u64) -> Result<(), String> {
+    let mut r = http(Duration::from_secs(15), limit).get(url).call().map_err(|e| format!("{url}: {e}"))?;
     let mut reader = r.body_mut().as_reader().take(f.size + 1);
     let mut out = std::fs::File::create(to).map_err(|e| e.to_string())?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     let mut n_total = 0u64;
     loop {
-        let n = reader.read(&mut buf).map_err(|e| format!("{}: {e}", f.name))?;
+        let n = reader.read(&mut buf).map_err(|e| format!("{url}: {e}"))?;
         if n == 0 {
             break;
         }
@@ -282,13 +452,14 @@ fn download(f: &FileEntry, to: &Path, base: u64, total: u64) -> Result<(), Strin
     }
     out.sync_all().map_err(|e| e.to_string())?;
     if n_total != f.size || hex::encode(hasher.finalize()) != f.sha256 {
-        return Err(format!("{} did not download correctly", f.name));
+        return Err(format!("{url}: {} did not download correctly", f.name));
     }
     Ok(())
 }
 
-fn run(m: &Manifest) -> Result<(), String> {
+fn run(m: &Manifest, from: &[String]) -> Result<(), String> {
     let files = files_for(m)?;
+    let all = sources();
     let staging = PathBuf::from(DIR).join("staging");
     let previous = PathBuf::from(DIR).join("previous");
     // Root-only: rollback.sh in here runs as root.
@@ -302,7 +473,7 @@ fn run(m: &Manifest) -> Result<(), String> {
     let total: u64 = files.iter().map(|f| f.size).sum();
     let mut base = 0;
     for f in &files {
-        download(f, &staging.join(&f.name), base, total)?;
+        download(f, &candidates(f, from, &all), &staging.join(&f.name), base, total)?;
         base += f.size;
     }
 
@@ -410,6 +581,58 @@ pub fn start() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn manifest(build: u32) -> Manifest {
+        Manifest { build, version: format!("0.0.{build}"), date: String::new(), notes: Value::Null, channels: Default::default() }
+    }
+
+    fn answer(base: &str, r: Result<u32, &str>) -> SourceResult {
+        SourceResult { base: base.into(), result: r.map(manifest).map_err(String::from), ms: 0 }
+    }
+
+    #[test]
+    fn mirrors_come_first_and_github_is_always_there() {
+        assert_eq!(sources_from(None, None), vec![GITHUB_BASE]);
+        assert_eq!(
+            sources_from(None, Some(" https://a.example/files/ ,https://b.example/files,, https://a.example/files")),
+            vec!["https://a.example/files", "https://b.example/files", GITHUB_BASE]
+        );
+        // Not https: ignored, never downgraded to.
+        assert_eq!(sources_from(None, Some("http://a.example/files,ftp://x,https://")), vec![GITHUB_BASE]);
+        // A test build talks to its one server only.
+        assert_eq!(
+            sources_from(Some("http://192.0.2.1:8765/manifest.json"), Some("https://a.example/files")),
+            vec!["http://192.0.2.1:8765"]
+        );
+    }
+
+    #[test]
+    fn the_newest_manifest_wins_and_lagging_mirrors_are_left_out() {
+        let results = vec![answer("stale", Ok(10)), answer("blocked", Err("timed out")), answer("fast", Ok(11)), answer("slow", Ok(11))];
+        let (m, from) = newest(&results).unwrap();
+        assert_eq!(m.build, 11);
+        assert_eq!(from, vec!["fast", "slow"]);
+        let err = newest(&[answer("a", Err("a: timed out")), answer("b", Err("b: bad signature"))]).unwrap_err();
+        assert_eq!(err, "a: timed out; b: bad signature");
+        assert!(newest(&[]).is_err());
+    }
+
+    #[test]
+    fn files_are_tried_at_the_answering_sources_first() {
+        let f = FileEntry { name: "zte-agent".into(), url: format!("{GITHUB_BASE}/zte-agent-relay-b11"), sha256: "0".repeat(64), size: 1 };
+        let all = vec!["https://m1/files".to_string(), "https://m2/files".to_string(), GITHUB_BASE.to_string()];
+        assert_eq!(
+            candidates(&f, &["https://m2/files".to_string()], &all),
+            vec![
+                "https://m2/files/zte-agent-relay-b11".to_string(),
+                "https://m1/files/zte-agent-relay-b11".to_string(),
+                format!("{GITHUB_BASE}/zte-agent-relay-b11"),
+            ]
+        );
+        // A file name that is not a plain name is only fetched from where the manifest says.
+        let odd = FileEntry { url: "https://x.example/a?b=../c".into(), ..f.clone() };
+        assert_eq!(candidates(&odd, &all, &all), vec!["https://x.example/a?b=../c".to_string()]);
+    }
 
     #[test]
     fn rejects_unsigned_or_tampered_manifests() {
