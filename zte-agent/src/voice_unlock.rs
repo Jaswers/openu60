@@ -217,8 +217,9 @@ fn read_with(s: &mut diag::Session) -> Result<Reading, String> {
     Ok(Reading { sms_only, nv, nv_status })
 }
 
-/// Writes the fixes the verdict asks for and reads both back.
-fn apply_fix(fix_sms_only: bool, fix_nv: bool) -> Result<Reading, String> {
+/// Writes the fixes the verdict asks for and reads both back. The second value says whether
+/// the modem confirmed that the change is on flash.
+fn apply_fix(fix_sms_only: bool, fix_nv: bool) -> Result<(Reading, String), String> {
     let mut s = diag::Session::open()?;
     let before = read_with(&mut s)?;
     // Re-judge on the fresh reading: never write on a stale verdict.
@@ -226,18 +227,27 @@ fn apply_fix(fix_sms_only: bool, fix_nv: bool) -> Result<Reading, String> {
         return Err("values changed before writing".into());
     }
     if fix_sms_only {
-        s.efs_put(SMS_ONLY_PATH, &[0x00])?;
+        s.efs_put(SMS_ONLY_PATH, &[0x00]).map_err(|e| format!("sms_only: {e}"))?;
     }
     if fix_nv {
         let mut nv = before.nv.clone();
         nv[0] &= !1;
-        s.nv_write(NV_ITEM, &nv)?;
+        s.nv_write(NV_ITEM, &nv).map_err(|e| {
+            let done = if fix_sms_only { " (sms_only was already written)" } else { "" };
+            format!("NV 5280: {e}{done}")
+        })?;
     }
     let after = read_with(&mut s)?;
     if judge(&after) != Verdict::Unlocked {
         return Err(format!("read back still locked: {:?}", judge(&after)));
     }
-    Ok(after)
+    // The values sit in the modem's RAM copy of EFS until it syncs. Ask for that now, so the
+    // reboot cannot lose them. Not fatal: a normal reboot also makes the modem sync.
+    let synced = match s.efs_sync() {
+        Ok(()) => "saved to flash".to_string(),
+        Err(e) => format!("flash sync not confirmed: {e}"),
+    };
+    Ok((after, synced))
 }
 
 impl VoiceUnlock {
@@ -314,7 +324,7 @@ impl VoiceUnlock {
                     return ("locked; waiting for the call to end".into(), seen, false);
                 }
                 match apply_fix(fix_sms_only, fix_nv) {
-                    Ok(after) => {
+                    Ok((after, synced)) => {
                         self.update(|s| {
                             s.fixed_sim = sim.clone();
                             s.fixed_boot = boot.clone();
@@ -325,7 +335,7 @@ impl VoiceUnlock {
                             (true, false) => "sms_only",
                             _ => "NV 5280",
                         };
-                        (format!("fixed {what}, read back OK; rebooting so IMS reloads"), Some(Ok(after)), true)
+                        (format!("fixed {what}, read back OK, {synced}; rebooting so IMS reloads"), Some(Ok(after)), true)
                     }
                     Err(e) => (format!("fix failed, nothing rebooted: {e}"), seen, false),
                 }
