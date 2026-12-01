@@ -173,6 +173,31 @@ fn decode_ucs2_hex(hex: &str) -> String {
     String::from_utf16_lossy(&units)
 }
 
+/// A default route (`/proc/net/route` text) on an interface other than the modem's. The
+/// modem keeps a route even with mobile data off, so its own interfaces do not count here.
+fn has_non_cellular_default_route(route_table: &str) -> bool {
+    route_table.lines().skip(1).any(|line| {
+        let mut f = line.split_whitespace();
+        let (Some(iface), Some(dest), _gateway, Some(flags)) = (f.next(), f.next(), f.next(), f.next()) else { return false };
+        let up = u32::from_str_radix(flags, 16).is_ok_and(|v| v & 1 != 0);
+        up && dest == "00000000" && !iface.starts_with("rmnet") && !iface.starts_with("wwan") && iface != "lo"
+    })
+}
+
+/// The sender of a message as text. The firmware hands numbers out either plain or as UCS-2
+/// hex, and a plain number can look like hex too: "1069…" with 12 or 16 digits used to be
+/// decoded into four random symbols. Real UCS-2 hex of a sender decodes to plain ASCII (digits,
+/// "+", a short name), so anything else means the value already was the number.
+fn decode_sender(raw: &str) -> String {
+    if is_ucs2_hex(raw) {
+        let text = decode_ucs2_hex(raw);
+        if !text.is_empty() && text.chars().all(|c| c.is_ascii_graphic() || c == ' ') {
+            return text;
+        }
+    }
+    raw.to_string()
+}
+
 /// Check if a string looks like UCS-2 hex (all hex chars, length multiple of 4).
 fn is_ucs2_hex(s: &str) -> bool {
     let s = s.trim();
@@ -403,12 +428,10 @@ fn forward_to(
                 "sms_time": format_sms_time(),
                 "id": "-1",
             });
-            let resp = ubus::call(
-                "zwrt_wms",
-                "zte_libwms_send_sms",
-                Some(&params.to_string()),
-            )
-            .map_err(|e| format!("sms forward: {e}"))?;
+            // Same path as a message sent from the app. Calling the firmware directly with
+            // plain fields, as this did before, is refused by firmware that encrypts SMS
+            // fields with a session key, so forwarding to a phone number never worked there.
+            let resp = crate::sms::send_request(params).map_err(|e| format!("sms forward: {e}"))?;
             check_sms_send_result(&resp)?;
 
             // Auto-delete the forwarded outgoing SMS to prevent conversation clutter
@@ -498,12 +521,7 @@ fn cleanup_forwarded_sms(forward_number: &str) {
     // Find the most recent sent SMS to the forward number
     let normalized_dest = normalize_phone(forward_number);
     for item in &messages {
-        let number = item["number"].as_str().unwrap_or("");
-        let decoded_number = if is_ucs2_hex(number) {
-            decode_ucs2_hex(number)
-        } else {
-            number.to_string()
-        };
+        let decoded_number = decode_sender(item["number"].as_str().unwrap_or(""));
 
         if normalize_phone(&decoded_number) == normalized_dest {
             let id = item["id"].as_u64()
@@ -651,6 +669,16 @@ impl SmsForwarder {
         eprintln!("[sms_forward] wan_rx disconnected");
     }
 
+    /// Whether an HTTP forward is worth trying: mobile data is connected, the Wi-Fi uplink is
+    /// up, or there is a default route over anything else (Ethernet WAN, USB). Looking at
+    /// mobile data alone, as this used to, refused every forward on a router that is online
+    /// through home Wi-Fi with mobile data switched off.
+    fn internet_up(&self) -> bool {
+        self.wan_connected.load(Ordering::Relaxed)
+            || crate::wifi_wan::uplink_state() == Some(true)
+            || std::fs::read_to_string("/proc/net/route").is_ok_and(|t| has_non_cellular_default_route(&t))
+    }
+
     /// How long the event loop may sleep before a safety-net poll: 15 min while
     /// forwarding is active, 1 h while it is disabled (the poll is a no-op then).
     fn fallback_poll_interval(&self) -> Duration {
@@ -792,8 +820,8 @@ impl SmsForwarder {
                         }
                     }
                     _ => {
-                        if !self.wan_connected.load(Ordering::Relaxed) {
-                            Some("no WAN connectivity (permanent error)".to_string())
+                        if !self.internet_up() {
+                            Some("no internet connection (permanent error)".to_string())
                         } else {
                             None
                         }
@@ -1051,11 +1079,7 @@ fn decode_new(sms_list: &[Value], after_id: u64) -> Vec<DecodedSms> {
             .unwrap_or("")
             .to_string();
 
-        let sender = if is_ucs2_hex(sender_raw) {
-            decode_ucs2_hex(sender_raw)
-        } else {
-            sender_raw.to_string()
-        };
+        let sender = decode_sender(sender_raw);
 
         let content = if is_ucs2_hex(content_raw) {
             decode_ucs2_hex(content_raw)
@@ -1404,6 +1428,35 @@ pub fn retry_forward(state: &AppState, body: &[u8]) -> (u16, Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_numbers_that_look_like_hex_are_not_decoded() {
+        // 16 digits: valid "UCS-2 hex", but it is the number itself.
+        assert_eq!(decode_sender("1069032822090182"), "1069032822090182");
+        assert_eq!(decode_sender("106930588888"), "106930588888");
+        // Real UCS-2 hex of a number, of "+86…" and of an alphanumeric sender.
+        assert_eq!(decode_sender("0031003000300038"), "1008");
+        assert_eq!(decode_sender(&encode_ucs2_hex("+8613800000000")), "+8613800000000");
+        assert_eq!(decode_sender(&encode_ucs2_hex("APPLE")), "APPLE");
+        // Odd lengths and plain text pass through.
+        assert_eq!(decode_sender("106930588888001"), "106930588888001");
+        assert_eq!(decode_sender("CMCC"), "CMCC");
+        assert_eq!(decode_sender(""), "");
+    }
+
+    #[test]
+    fn online_through_wifi_or_ethernet_counts_but_the_modem_route_does_not() {
+        let head = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n";
+        let lan = "br-lan\t0000A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n";
+        let modem = "rmnet_data0\t00000000\t01020364\t0003\t0\t0\t100\t00000000\t0\t0\t0\n";
+        let wifi = "wlan4\t00000000\t0132A8C0\t0003\t0\t0\t10\t00000000\t0\t0\t0\n";
+        let down = "eth0\t00000000\t0132A8C0\t0002\t0\t0\t10\t00000000\t0\t0\t0\n";
+        assert!(!has_non_cellular_default_route(&format!("{head}{lan}")));
+        assert!(!has_non_cellular_default_route(&format!("{head}{lan}{modem}")));
+        assert!(has_non_cellular_default_route(&format!("{head}{lan}{modem}{wifi}")));
+        assert!(!has_non_cellular_default_route(&format!("{head}{lan}{down}")));
+        assert!(!has_non_cellular_default_route(""));
+    }
 
     /// The session key is process-global; keep the tests that set it from interleaving.
     static KEY_LOCK: Mutex<()> = Mutex::new(());

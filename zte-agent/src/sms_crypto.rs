@@ -171,8 +171,10 @@ fn ucs2_hex_to_text(value: &str) -> Option<String> {
         .map(|i| u16::from_str_radix(&value[i..i + 4], 16).ok())
         .collect();
     let text = String::from_utf16_lossy(&units?);
-    // A real UCS-2 number decodes to digits/+/*/# and letters (alphanumeric sender IDs).
-    if text.chars().all(|c| c.is_alphanumeric() || "+*#-. ".contains(c)) { Some(text) } else { None }
+    // A real UCS-2 number decodes to digits/+/*/# and ASCII letters (alphanumeric sender IDs).
+    // ASCII only: a plain number such as "1069…" with 12 or 16 digits is valid hex too, and
+    // read as UCS-2 it gives letters of other scripts, which must not pass as a sender.
+    if text.chars().all(|c| c.is_ascii_alphanumeric() || "+*#-. ".contains(c)) { Some(text) } else { None }
 }
 
 /// Decrypt the `number` and `content` of every message in a `zte_libwms_get_sms_data`

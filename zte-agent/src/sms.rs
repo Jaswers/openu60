@@ -43,41 +43,61 @@ pub fn sms_capacity(_state: &AppState) -> (u16, Value) {
 }
 
 pub fn sms_send(_state: &AppState, body: &[u8]) -> (u16, Value) {
-    let mut parsed: Value = match serde_json::from_slice(body) {
+    let parsed: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(_) => return (400, json!({"ok": false, "error": "invalid JSON"})),
     };
-    // The firmware rejects anything but digits and a leading "+" ("Invalid argument"); numbers
-    // picked from Contacts carry spaces, dashes, brackets and invisible direction marks.
-    // Several recipients are separated by ";".
-    if let Some(raw) = parsed["number"].as_str() {
-        let cleaned: Vec<String> = raw
-            .split([';', ','])
-            .map(|n| {
-                let n = n.trim();
-                let plus = n.starts_with('+') || n.starts_with('\u{ff0b}');
-                let digits: String = n.chars().filter(|c| c.is_ascii_digit()).collect();
-                if plus { format!("+{digits}") } else { digits }
-            })
-            .filter(|n| n.trim_start_matches('+').len() >= 3)
-            .collect();
-        if cleaned.is_empty() {
-            return (400, json!({"ok": false, "error": "invalid phone number"}));
+    match send_request(parsed) {
+        Ok(data) => (200, json!({"ok": true, "data": data})),
+        Err(SendError::BadNumber) => (400, json!({"ok": false, "error": "invalid phone number"})),
+        Err(SendError::Firmware(e)) => (503, json!({"ok": false, "error": e})),
+    }
+}
+
+pub(crate) enum SendError {
+    BadNumber,
+    Firmware(String),
+}
+
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SendError::BadNumber => f.write_str("invalid phone number"),
+            SendError::Firmware(e) => f.write_str(e),
         }
-        parsed["number"] = Value::String(cleaned.join(";"));
+    }
+}
+
+/// The firmware rejects anything but digits and a leading "+" ("Invalid argument"); numbers
+/// picked from Contacts carry spaces, dashes, brackets and invisible direction marks.
+/// Several recipients are separated by ";". None when no usable number is left.
+pub(crate) fn clean_numbers(raw: &str) -> Option<String> {
+    let cleaned: Vec<String> = raw
+        .split([';', ','])
+        .map(|n| {
+            let n = n.trim();
+            let plus = n.starts_with('+') || n.starts_with('\u{ff0b}');
+            let digits: String = n.chars().filter(|c| c.is_ascii_digit()).collect();
+            if plus { format!("+{digits}") } else { digits }
+        })
+        .filter(|n| n.trim_start_matches('+').len() >= 3)
+        .collect();
+    (!cleaned.is_empty()).then(|| cleaned.join(";"))
+}
+
+/// Sends one `zte_libwms_send_sms` request the way the firmware wants it: cleaned number(s),
+/// then `number` and `message_body` encrypted with a session key registered just before.
+/// Every sender in the agent goes through here (the app's messages, SMS forwarding): the
+/// firmware refuses a request whose fields are not encrypted with its current key.
+pub(crate) fn send_request(mut parsed: Value) -> Result<Value, SendError> {
+    if let Some(raw) = parsed["number"].as_str() {
+        parsed["number"] = Value::String(clean_numbers(raw).ok_or(SendError::BadNumber)?);
     }
     // Always register a fresh key right before sending so the firmware decrypts with the
     // key we encrypt with, even if a browser session changed it meanwhile.
-    if let Err(e) = crate::sms_crypto::rekey() {
-        return (503, json!({"ok": false, "error": format!("sms key: {e}")}));
-    }
-    if let Err(e) = crate::sms_crypto::encrypt_send_request(&mut parsed) {
-        return (503, json!({"ok": false, "error": format!("sms encrypt: {e}")}));
-    }
-    match ubus::call("zwrt_wms", "zte_libwms_send_sms", Some(&parsed.to_string())) {
-        Ok(data) => (200, json!({"ok": true, "data": data})),
-        Err(e) => (503, json!({"ok": false, "error": e})),
-    }
+    crate::sms_crypto::rekey().map_err(|e| SendError::Firmware(format!("sms key: {e}")))?;
+    crate::sms_crypto::encrypt_send_request(&mut parsed).map_err(|e| SendError::Firmware(format!("sms encrypt: {e}")))?;
+    ubus::call("zwrt_wms", "zte_libwms_send_sms", Some(&parsed.to_string())).map_err(SendError::Firmware)
 }
 
 /// Delete one or more SMS by id.
@@ -236,5 +256,21 @@ pub fn sms_mark_read(_state: &AppState, body: &[u8]) -> (u16, Value) {
     match ubus::call("zwrt_wms", "zwrt_wms_modify_tag", Some(&parsed.to_string())) {
         Ok(data) => (200, json!({"ok": true, "data": data})),
         Err(e) => (503, json!({"ok": false, "error": e})),
+    }
+}
+
+#[cfg(test)]
+mod send_tests {
+    use super::clean_numbers;
+
+    #[test]
+    fn numbers_are_reduced_to_what_the_firmware_accepts() {
+        assert_eq!(clean_numbers("+86 138-0000 0000").as_deref(), Some("+8613800000000"));
+        assert_eq!(clean_numbers("(02) 9000 0000; 10086 ,").as_deref(), Some("0290000000;10086"));
+        assert_eq!(clean_numbers("\u{ff0b}8613800000000").as_deref(), Some("+8613800000000"));
+        // Direction marks around a number copied from Contacts.
+        assert_eq!(clean_numbers("\u{202a}10086\u{202c}").as_deref(), Some("10086"));
+        assert_eq!(clean_numbers(""), None);
+        assert_eq!(clean_numbers("ab; +1"), None);
     }
 }
