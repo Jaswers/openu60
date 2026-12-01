@@ -88,7 +88,10 @@ export default function Call() {
   usePoll(async () => {
     try {
       const d = await api.get('/api/call/status')
-      setCalls(Array.isArray(d?.calls) ? d.calls : [])
+      // AT+CLCC 也会列出数据/IMS 承载（mode 1、2），只有 mode 0 才是语音通话。U60 Pro 上常驻两条
+      // 号码为空的 active 数据条目，不过滤的话这里会一直显示“通话中 · 未知号码”。
+      const all: CallEntry[] = Array.isArray(d?.calls) ? d.calls : []
+      setCalls(all.filter((c) => Number(c.mode ?? 0) === 0))
     } catch {
       /* AT 端口可能忙，静默 */
     }
