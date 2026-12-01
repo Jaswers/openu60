@@ -222,3 +222,86 @@ async fn switch_relay() {
     assert!(out.contains("\"tag\":\"main\""), "{out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A UDP hop in front of `relay` that holds every packet for `delay`: a far-away relay.
+async fn slow_hop(relay: std::net::SocketAddr, delay: Duration) -> std::net::SocketAddr {
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let addr = sock.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut client = None;
+        let mut buf = [0u8; 2048];
+        loop {
+            let Ok((n, from)) = sock.recv_from(&mut buf).await else { return };
+            let to = if from == relay {
+                match client {
+                    Some(c) => c,
+                    None => continue,
+                }
+            } else {
+                client = Some(from);
+                relay
+            };
+            let (sock, data) = (Arc::clone(&sock), buf[..n].to_vec());
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                let _ = sock.send_to(&data, to).await;
+            });
+        }
+    });
+    addr
+}
+
+/// With several relays the phone goes through the nearest one that answers, whatever the
+/// order of the list, and a relay that is down does not hold the connection up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nearest_relay_first() {
+    let mut relay_addrs = Vec::new();
+    for _ in 0..2 {
+        let relay = Relay::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        relay_addrs.push(relay.local_addr().unwrap());
+        tokio::spawn(relay.serve());
+    }
+    let (near, far_relay) = (relay_addrs[0], relay_addrs[1]);
+    let far = slow_hop(far_relay, Duration::from_millis(60)).await;
+    // Nothing listens here: a relay that is down or blocked.
+    let dead = UdpSocket::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+
+    let http_port = fake_agent("main").await;
+    let bootstrap_port = fake_agent("bootstrap").await;
+    let voice_port = fake_voice().await;
+    let dir = std::env::temp_dir().join(format!("ou60-e2e-{}-nearest", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        format!("{{\"enabled\":true,\"relays\":[\"{far_relay}\",\"{near}\"],\"http_port\":{http_port},\"voice_port\":{voice_port},\"bootstrap_port\":{bootstrap_port}}}"),
+    )
+    .unwrap();
+    let device = DeviceService::new(dir.clone()).unwrap();
+    let phone = Arc::new(Identity::generate().unwrap());
+    device.pair(&hex::encode(phone.public), "test phone").unwrap();
+    device.start();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let order = openu60_tunnel::phone::relays_by_speed(&[dead.to_string(), far.to_string(), near.to_string()]).await;
+    assert_eq!(order, vec![near.to_string(), far.to_string(), dead.to_string()]);
+
+    let params = PhoneParams {
+        relays: vec![dead.to_string(), far.to_string(), near.to_string()],
+        device_id: device.identity().device_id(),
+        device_key: device.identity().public,
+        tcp_port: 0,
+        udp_port: 0,
+        force_relay: true,
+    };
+    let started = std::time::Instant::now();
+    let tunnel = tokio::time::timeout(Duration::from_secs(20), PhoneTunnel::connect(phone, params))
+        .await
+        .expect("connect timed out")
+        .expect("connect failed");
+    assert_eq!(tunnel.info().relay, near.to_string());
+    assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
+    tunnel.close();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

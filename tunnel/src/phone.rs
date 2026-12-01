@@ -82,14 +82,80 @@ async fn next_event(
     }
 }
 
+/// How long a relay may take to answer the ordering probe before it counts as silent.
+const ORDER_PROBE: Duration = Duration::from_millis(1500);
+/// Once one relay has answered, the others get this much longer: a relay slower than that is
+/// not going to be the better path, so there is no point in holding the connection up for it.
+const ORDER_GRACE: Duration = Duration::from_millis(250);
+
+/// The order to try relays in, given each one's probe round trip (None: no answer in time).
+/// Relays that answered come first, fastest first; the others keep their configured order
+/// behind them as a fallback, since one lost probe does not mean a relay is down.
+pub fn order_by_rtt(relays: &[String], rtt_ms: &[Option<u64>]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut ranked: Vec<(usize, &String)> =
+        relays.iter().enumerate().filter(|(_, r)| seen.insert(r.as_str())).collect();
+    // Stable: equal round trips and silent relays stay in the configured order.
+    ranked.sort_by_key(|(i, _)| match rtt_ms.get(*i).copied().flatten() {
+        Some(ms) => (0u8, ms),
+        None => (1, 0),
+    });
+    ranked.into_iter().map(|(_, r)| r.clone()).collect()
+}
+
+/// Probes every relay at once from this phone and returns them nearest first. With a single
+/// relay there is nothing to choose and nothing is sent.
+pub async fn relays_by_speed(relays: &[String]) -> Vec<String> {
+    if relays.len() < 2 {
+        return relays.to_vec();
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    for (i, relay) in relays.iter().cloned().enumerate() {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let r = crate::probe::probe_relay(&relay, ORDER_PROBE).await;
+            let _ = tx.send((i, r.ok.then_some(r.rtt_ms.unwrap_or(0))));
+        });
+    }
+    drop(tx);
+    let mut rtt: Vec<Option<u64>> = vec![None; relays.len()];
+    let mut deadline = Instant::now() + ORDER_PROBE + Duration::from_millis(200);
+    let mut answered = false;
+    while let Ok(Some((i, ms))) = tokio::time::timeout_at(deadline.into(), rx.recv()).await {
+        rtt[i] = ms;
+        if ms.is_some() && !answered {
+            answered = true;
+            deadline = deadline.min(Instant::now() + ORDER_GRACE);
+        }
+    }
+    let order = order_by_rtt(relays, &rtt);
+    log::info!(
+        "relay order: {}",
+        order
+            .iter()
+            .map(|r| {
+                let i = relays.iter().position(|x| x == r).unwrap_or(0);
+                match rtt[i] {
+                    Some(ms) => format!("{r} ({ms} ms)"),
+                    None => format!("{r} (no answer yet)"),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    order
+}
+
 impl PhoneTunnel {
-    /// Tries each relay in turn; the first one that gets a connection up wins.
+    /// Tries each relay in turn, nearest first (see [`relays_by_speed`]); the first one that
+    /// gets a connection up wins.
     pub async fn connect(identity: Arc<Identity>, params: PhoneParams) -> Result<PhoneTunnel, String> {
         if params.relays.is_empty() {
             return Err("no relay configured".into());
         }
+        let relays = relays_by_speed(&params.relays).await;
         let mut errors = Vec::new();
-        for relay in &params.relays {
+        for relay in &relays {
             match timeout(Duration::from_secs(25), Self::connect_via(Arc::clone(&identity), &params, relay)).await {
                 Ok(Ok(t)) => return Ok(t),
                 Ok(Err(e)) => errors.push(format!("{relay}: {e}")),
@@ -375,4 +441,32 @@ async fn bind_udp(preferred: u16) -> Result<UdpSocket, String> {
         }
     }
     UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.map_err(|e| format!("local udp: {e}"))
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::order_by_rtt;
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn fastest_relay_goes_first() {
+        let relays = names(&["sydney:443", "singapore:443", "tokyo:443"]);
+        assert_eq!(order_by_rtt(&relays, &[Some(240), Some(70), Some(110)]), names(&["singapore:443", "tokyo:443", "sydney:443"]));
+    }
+
+    #[test]
+    fn silent_relays_stay_as_a_fallback_in_their_own_order() {
+        let relays = names(&["a:443", "b:443", "c:443", "d:443"]);
+        assert_eq!(order_by_rtt(&relays, &[None, Some(90), None, Some(20)]), names(&["d:443", "b:443", "a:443", "c:443"]));
+        assert_eq!(order_by_rtt(&relays, &[None, None, None, None]), relays);
+    }
+
+    #[test]
+    fn ties_keep_the_configured_order_and_duplicates_are_dropped() {
+        let relays = names(&["a:443", "b:443", "a:443"]);
+        assert_eq!(order_by_rtt(&relays, &[Some(30), Some(30), Some(5)]), names(&["a:443", "b:443"]));
+    }
 }
