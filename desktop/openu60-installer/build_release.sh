@@ -2,7 +2,7 @@
 # Builds installers from your own checkout (agent with NO relay / push defaults, channel "dev",
 # so it never replaces itself with official online updates). Official releases, with online
 # updates, are made by scripts/u60/release.sh.
-# Output: desktop/openu60-installer/dist/ (+ SHA256SUMS). Needs rustup, zig and cargo-zigbuild.
+# Output: desktop/openu60-installer/dist/ (+ SHA256SUMS; the Mac one is a zip, see mac_zip.sh). Needs rustup, zig and cargo-zigbuild.
 #   desktop/openu60-installer/build_release.sh
 set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -40,6 +40,9 @@ for f in "$DIST"/* "$REPO/target/aarch64-unknown-linux-musl/release/zte-agent"; 
     if strings -n 6 "$f" | grep -q -E "/Users/|/home/[a-z]"; then echo "  build path left in $f"; bad=1; fi
 done
 [ "$bad" = 0 ] || { echo "FAILED: remove the paths above before publishing"; exit 1; }
+# Mac: a zip with a double-clickable .command instead of the bare binary (see mac_zip.sh).
+"$HERE/mac_zip.sh" "$DIST/OpenU60-Installer-macOS-arm64" "$DIST" >/dev/null
+rm "$DIST/OpenU60-Installer-macOS-arm64"
 (cd "$DIST" && shasum -a 256 * > SHA256SUMS)
 ls -l "$DIST"
 echo "OK. Also scan dist/ for your own server names before uploading."

@@ -115,6 +115,9 @@ fi
 for f in "$OUT/installer"/*; do
     if strings -n 6 "$f" | grep -q -E "/Users/|/home/[a-z]"; then echo "build path left in $f"; exit 1; fi
 done
+# Mac: a zip with a double-clickable .command instead of the bare binary (see mac_zip.sh).
+"$INST/mac_zip.sh" "$OUT/installer/OpenU60-Installer-macOS-arm64" "$OUT/installer" >/dev/null
+rm "$OUT/installer/OpenU60-Installer-macOS-arm64"
 (cd "$OUT/installer" && shasum -a 256 * > SHA256SUMS)
 ls -l "$R" "$OUT/installer"
 

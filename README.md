@@ -88,10 +88,10 @@ OpenU60 让中国手机卡常驻在中兴 U60 Pro 里。路由器上运行一个
 |---|---|
 | Windows 10/11，想在外面也能用手机连路由器 | `OpenU60-Installer-Windows-relay.exe`（带作者的中继，见下） |
 | Windows 10/11，只在家里用或自建中继 | `OpenU60-Installer-Windows.exe` |
-| Mac（Apple 芯片） | `OpenU60-Installer-macOS-arm64` |
+| Mac（Apple 芯片：M1 及以后） | `OpenU60-Installer-macOS-arm64.zip` |
 | Linux（x86-64） | `OpenU60-Installer-Linux-x64` |
 
-它是一个文件，里面已经带着路由器要装的程序。双击运行（Mac/Linux 在终端里运行），按菜单数字操作：
+它是一个文件，里面已经带着路由器要装的程序。双击运行（Mac 见下面的说明，Linux 在终端里运行），按菜单数字操作：
 
 1. **开启 USB 调试**：USB 线连好路由器，电脑连上路由器的 Wi-Fi，输入路由器后台密码。
 2. **备份路由器配置**：几秒钟，保存在用户文件夹的 `OpenU60-备份` 里。
@@ -106,7 +106,15 @@ OpenU60 让中国手机卡常驻在中兴 U60 Pro 里。路由器上运行一个
 - 程序没有付费签名，Windows 可能弹出「Windows 已保护你的电脑」，点「更多信息」→「仍要运行」。
 - 电脑里没有 adb 时，程序会问你要不要从 Google 官网下载，选是就行。Windows 默认**不认识**路由器的调试接口：第 1 步之后如果电脑认不出 ADB，程序会下载 Google 官方 USB 驱动、打开设备管理器，并告诉你每一步点哪里（在带黄色感叹号的设备上手动选「Android ADB Interface」）。这一步每台电脑只做一次。
 
-**Mac 下载后**要先在终端里运行 `xattr -d com.apple.quarantine OpenU60-Installer-macOS-arm64 && chmod +x OpenU60-Installer-macOS-arm64`，再 `./OpenU60-Installer-macOS-arm64`。
+**Mac 上这样打开：**
+
+1. 双击下载到的 `OpenU60-Installer-macOS-arm64.zip`，会解压出一个同名文件夹。
+2. 双击里面的 `OpenU60-Installer.command`，它会在「终端」里打开。
+3. 第一次 macOS 会拦住（提示「未打开」或「Apple 无法验证」）：点「完成」，打开 **系统设置 → 隐私与安全性**，拉到最下面点 **「仍要打开」**，输入开机密码。之后再双击就能直接运行。
+
+这个程序没有购买 Apple 的签名，所以有第 3 步。不想去系统设置的话：打开「终端」，输入 `xattr -c ` （后面带一个空格），把 `OpenU60-Installer.command` 拖进终端窗口，回车，然后再双击它。
+
+> 如果你下载到的是不带 `.zip` 的 `OpenU60-Installer-macOS-arm64`（以前的打包方式），双击会被「文本编辑」打开并提示「未能打开文稿」。换成上面的 zip，或者在终端里运行：`cd ~/Downloads; xattr -c OpenU60-Installer-macOS-arm64; chmod +x OpenU60-Installer-macOS-arm64 && ./OpenU60-Installer-macOS-arm64`
 
 **以后更新不用电脑：** 用 v0.2.0 及以后的安装程序装过一次，之后路由器软件可以直接在手机 App「设置 → 设备 → 路由器软件」里在线更新。路由器自己从本仓库的 Releases 下载更新包，核对签名和每个文件的校验值后才替换；新版本如果启动不了，路由器会在几分钟内自动恢复旧版本。用 v0.1.0 装的，需要再用新安装程序装一次（保留密码，不会清数据）。
 
