@@ -4,7 +4,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
 use crate::system::spawn_named;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -24,6 +24,16 @@ const INTER_SMS_DELAY_MS: u64 = 1000;
 const FALLBACK_POLL_SECS: u64 = 900;
 /// ... and while forwarding is disabled (the poll is a no-op then).
 const FALLBACK_POLL_DISABLED_SECS: u64 = 3600;
+/// While forwards wait for a connection, the event loop wakes this often to look for one.
+/// With nothing waiting there is no such wakeup.
+const PENDING_CHECK_SECS: u64 = 30;
+/// A waiting forward is given up after a day.
+const PENDING_MAX_AGE_SECS: i64 = 86_400;
+/// Seconds until the next try after a waiting forward was tried and failed; the last value
+/// repeats.
+const PENDING_BACKOFF_SECS: [i64; 5] = [60, 120, 300, 600, 900];
+/// Timestamps before this (2024-01-01) were taken before the router knew the time.
+const SANE_EPOCH: i64 = 1_704_067_200;
 
 // ── Data types ──────────────────────────────────────────────────────
 
@@ -148,6 +158,26 @@ pub struct ForwardLogEntry {
     pub content: String,
     #[serde(default)]
     pub date: String,
+    /// Not sent yet and waiting to be sent by itself: the router was offline, or the
+    /// destination could not be reached. See `flush_pending`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pending: bool,
+    /// Tries that failed while waiting.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub retries: u32,
+    /// Not to be tried before this time.
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub next_try: i64,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
 }
 
 // ── SMS message from ubus ───────────────────────────────────────────
@@ -360,6 +390,10 @@ fn format_message(sms: &DecodedSms) -> String {
 fn http_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(HTTP_TIMEOUT_SECS)))
+        // 4xx/5xx come back as answers, for check_http_status to sort into "will not change"
+        // (4xx) and "can pass". Left on, ureq turns them all into one error and a wrong token
+        // would be retried like a server that is briefly down.
+        .http_status_as_error(false)
         .build()
         .into()
 }
@@ -547,6 +581,65 @@ fn is_transient_error(err: &str) -> bool {
     !err.contains("(permanent error)")
 }
 
+// ── Forwards waiting for a connection ───────────────────────────────
+
+#[derive(Debug, PartialEq)]
+enum PendingStep {
+    /// Not now: not due yet, or still offline.
+    Wait,
+    Try,
+    /// Stop waiting and leave this text as the entry's error.
+    GiveUp(String),
+}
+
+/// What to do with a waiting forward. `rule` is the entry's rule as it is now.
+fn pending_step(
+    entry: &ForwardLogEntry,
+    now: i64,
+    forwarding_on: bool,
+    rule: Option<&ForwardRule>,
+    has_service: bool,
+    internet: bool,
+) -> PendingStep {
+    if !forwarding_on {
+        return PendingStep::GiveUp("not sent: forwarding was turned off while this was waiting".into());
+    }
+    let Some(rule) = rule else {
+        return PendingStep::GiveUp("not sent: the rule was deleted while this was waiting".into());
+    };
+    if !rule.enabled {
+        return PendingStep::GiveUp("not sent: the rule was turned off while this was waiting".into());
+    }
+    // An entry stamped before the router knew the time has no usable age; it goes out with the
+    // first connection, which is also what sets the clock.
+    if entry.timestamp >= SANE_EPOCH && now - entry.timestamp > PENDING_MAX_AGE_SECS {
+        return PendingStep::GiveUp("not sent: no connection for 24 hours".into());
+    }
+    // A next_try further away than the longest backoff means the clock moved: ignore it.
+    let longest = PENDING_BACKOFF_SECS[PENDING_BACKOFF_SECS.len() - 1];
+    if now < entry.next_try && entry.next_try - now <= longest {
+        return PendingStep::Wait;
+    }
+    let online = match rule.destination {
+        ForwardDestination::Sms { .. } => has_service,
+        _ => internet,
+    };
+    if online { PendingStep::Try } else { PendingStep::Wait }
+}
+
+/// Seconds to wait after the `retries`-th failed try of a waiting forward.
+fn pending_backoff(retries: u32) -> i64 {
+    let i = (retries.max(1) as usize - 1).min(PENDING_BACKOFF_SECS.len() - 1);
+    PENDING_BACKOFF_SECS[i]
+}
+
+/// Whether a forward that failed after its immediate retries should wait and go out later.
+/// Only for HTTP destinations and failures that can pass. A forward by SMS is not repeated
+/// later: a send that fails half-way may still have gone out, and each one can cost money.
+fn waits_after_failure(dest: &ForwardDestination, err: &str) -> bool {
+    !matches!(dest, ForwardDestination::Sms { .. }) && is_transient_error(err)
+}
+
 // ── Time helper ─────────────────────────────────────────────────────
 
 fn now_ts() -> i64 {
@@ -706,9 +799,13 @@ impl SmsForwarder {
     fn event_loop(&self, rx: mpsc::Receiver<Value>) {
         self.init_watermark();
 
+        let mut last_poll = Instant::now();
         loop {
-            // Wait for an event, or run a safety-net poll after the fallback interval
-            match rx.recv_timeout(self.fallback_poll_interval()) {
+            // Wait for an event, or run a safety-net poll after the fallback interval. While
+            // forwards are waiting for a connection, wake sooner to look for one.
+            let poll_every = self.fallback_poll_interval();
+            let wait = if self.has_pending() { poll_every.min(Duration::from_secs(PENDING_CHECK_SECS)) } else { poll_every };
+            match rx.recv_timeout(wait) {
                 Ok(event) => {
                     if event["wms_status"].as_str() != Some("new_sms_received") {
                         continue;
@@ -721,11 +818,17 @@ impl SmsForwarder {
                     std::thread::sleep(Duration::from_millis(500));
                     let last_id = self.state.lock().unwrap().last_forwarded_id;
                     eprintln!("[sms_forward] SMS event received, processing after id {last_id}");
+                    // Older messages first, if the connection is back.
+                    self.flush_pending();
                     self.process_new_messages(last_id);
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
+                    self.flush_pending();
                     // Fallback poll for any missed events
-                    self.poll_once();
+                    if last_poll.elapsed() >= poll_every {
+                        self.poll_once();
+                        last_poll = Instant::now();
+                    }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     eprintln!("[sms_forward] event channel disconnected, falling back to polling");
@@ -758,9 +861,104 @@ impl SmsForwarder {
     /// Pure polling fallback if event bus dies entirely.
     fn poll_loop(&self) {
         loop {
+            self.flush_pending();
             self.poll_once();
             let interval = self.config.lock().unwrap().poll_interval_secs.max(10);
             std::thread::sleep(Duration::from_secs(interval));
+        }
+    }
+
+    fn has_pending(&self) -> bool {
+        self.state.lock().unwrap().log.iter().any(|e| e.pending && !e.success)
+    }
+
+    /// Sends the forwards that are waiting for a connection, oldest first, when there is one.
+    /// Runs on the event-loop thread only. Mark-read and delete-after-forward are not applied
+    /// to a message that goes out late.
+    fn flush_pending(&self) {
+        let waiting: Vec<ForwardLogEntry> =
+            self.state.lock().unwrap().log.iter().filter(|e| e.pending && !e.success).cloned().collect();
+        if waiting.is_empty() {
+            return;
+        }
+        let config = self.config.lock().unwrap().clone();
+        let has_service = self.has_service.load(Ordering::Relaxed);
+        let internet = self.internet_up();
+        let agent = http_agent();
+        let mut changed = false;
+        let mut sent = false;
+
+        for entry in &waiting {
+            let now = now_ts();
+            let rule = config.rules.iter().find(|r| r.id == entry.rule_id);
+            let step = pending_step(entry, now, config.enabled, rule, has_service, internet);
+            // Err: the error text, and whether the forward keeps waiting.
+            let outcome: Result<(), (String, bool)> = match (step, rule) {
+                (PendingStep::Wait, _) => continue,
+                (PendingStep::GiveUp(why), _) => Err((why, false)),
+                (PendingStep::Try, None) => continue,
+                (PendingStep::Try, Some(rule)) => {
+                    if sent {
+                        std::thread::sleep(Duration::from_millis(INTER_SMS_DELAY_MS));
+                    }
+                    let sms = DecodedSms {
+                        id: entry.sms_id,
+                        sender: entry.sender.clone(),
+                        content: entry.content.clone(),
+                        date: entry.date.clone(),
+                    };
+                    sent = true;
+                    match forward_to(&rule.destination, &sms, &agent) {
+                        Ok(()) => Ok(()),
+                        Err(e) => {
+                            let keeps_waiting = waits_after_failure(&rule.destination, &e);
+                            Err((e, keeps_waiting))
+                        }
+                    }
+                }
+            };
+            // A try that failed for a reason that can pass: the connection is probably not
+            // really there, so leave the rest for the next look.
+            let stop = matches!(outcome, Err((_, true)));
+
+            let mut state = self.state.lock().unwrap();
+            // The log may have changed meanwhile (cleared, trimmed, retried by hand).
+            let Some(live) = state.log.iter_mut().find(|e| {
+                e.pending && !e.success && e.sms_id == entry.sms_id && e.rule_id == entry.rule_id && e.timestamp == entry.timestamp
+            }) else {
+                continue;
+            };
+            match outcome {
+                Ok(()) => {
+                    eprintln!("[sms_forward] sent waiting SMS {} -> {}", live.sms_id, live.destination_type);
+                    live.success = true;
+                    live.error = None;
+                    live.pending = false;
+                    live.next_try = 0;
+                    live.timestamp = now_ts();
+                }
+                Err((e, true)) => {
+                    live.retries += 1;
+                    live.next_try = now_ts() + pending_backoff(live.retries);
+                    eprintln!("[sms_forward] waiting SMS {} -> {} failed again (try {}): {e}", live.sms_id, live.destination_type, live.retries);
+                    live.error = Some(format!("{e} (will try again)"));
+                }
+                Err((e, false)) => {
+                    eprintln!("[sms_forward] waiting SMS {} -> {} dropped: {e}", live.sms_id, live.destination_type);
+                    live.pending = false;
+                    live.next_try = 0;
+                    live.error = Some(e);
+                }
+            }
+            changed = true;
+            drop(state);
+            if stop {
+                break;
+            }
+        }
+
+        if changed {
+            save_state(&self.state.lock().unwrap());
         }
     }
 
@@ -814,14 +1012,14 @@ impl SmsForwarder {
                 let connectivity_err = match &rule.destination {
                     ForwardDestination::Sms { .. } => {
                         if !self.has_service.load(Ordering::Relaxed) {
-                            Some("no cellular service (permanent error)".to_string())
+                            Some("no cellular service".to_string())
                         } else {
                             None
                         }
                     }
                     _ => {
                         if !self.internet_up() {
-                            Some("no internet connection (permanent error)".to_string())
+                            Some("no internet connection".to_string())
                         } else {
                             None
                         }
@@ -829,7 +1027,7 @@ impl SmsForwarder {
                 };
 
                 if let Some(err) = connectivity_err {
-                    eprintln!("[sms_forward] skipping forward for SMS {} -> {}: {err}", sms.id, destination_type_name(&rule.destination));
+                    eprintln!("[sms_forward] SMS {} -> {} waits: {err}", sms.id, destination_type_name(&rule.destination));
                     let entry = ForwardLogEntry {
                         timestamp: now_ts(),
                         sms_id: sms.id,
@@ -838,10 +1036,13 @@ impl SmsForwarder {
                         rule_name: rule.name.clone(),
                         destination_type: destination_type_name(&rule.destination).to_string(),
                         success: false,
-                        error: Some(err),
+                        error: Some(format!("{err} (will be sent when the connection is back)")),
                         rule_id: rule.id,
                         content: sms.content.clone(),
                         date: sms.date.clone(),
+                        pending: true,
+                        retries: 0,
+                        next_try: 0,
                     };
                     let mut state = self.state.lock().unwrap();
                     state.log.push(entry);
@@ -862,6 +1063,10 @@ impl SmsForwarder {
                 if result.is_err() {
                     all_succeeded = false;
                 }
+                // A failure that can pass (no route after all, DNS, a server error) waits and
+                // goes out later instead of being lost.
+                let waits = result.as_ref().is_err_and(|e| waits_after_failure(&rule.destination, e));
+                let result = if waits { result.map_err(|e| format!("{e} (will try again)")) } else { result };
 
                 let entry = ForwardLogEntry {
                     timestamp: now_ts(),
@@ -875,6 +1080,9 @@ impl SmsForwarder {
                     rule_id: rule.id,
                     content: sms.content.clone(),
                     date: sms.date.clone(),
+                    pending: waits,
+                    retries: 0,
+                    next_try: if waits { now_ts() + PENDING_BACKOFF_SECS[0] } else { 0 },
                 };
 
                 let mut state = self.state.lock().unwrap();
@@ -1410,6 +1618,8 @@ pub fn retry_forward(state: &AppState, body: &[u8]) -> (u16, Value) {
                 entry.success = true;
                 entry.error = None;
                 entry.timestamp = now_ts();
+                entry.pending = false;
+                entry.next_try = 0;
             }
             Err(e) => {
                 entry.error = Some(e.clone());
@@ -1428,6 +1638,194 @@ pub fn retry_forward(state: &AppState, body: &[u8]) -> (u16, Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn waiting_entry(timestamp: i64, next_try: i64) -> ForwardLogEntry {
+        ForwardLogEntry {
+            timestamp,
+            sms_id: 7,
+            sender: "10086".into(),
+            content_preview: "code 1234".into(),
+            rule_name: "tg".into(),
+            destination_type: "telegram".into(),
+            success: false,
+            error: Some("no internet connection (will be sent when the connection is back)".into()),
+            rule_id: 1,
+            content: "code 1234".into(),
+            date: String::new(),
+            pending: true,
+            retries: 0,
+            next_try,
+        }
+    }
+
+    fn rule(enabled: bool, destination: ForwardDestination) -> ForwardRule {
+        ForwardRule { id: 1, name: "tg".into(), enabled, filter: SmsFilter::All, destination }
+    }
+
+    fn webhook() -> ForwardDestination {
+        ForwardDestination::Webhook { url: "https://example.invalid/hook".into(), method: "POST".into(), headers: vec![] }
+    }
+
+    fn by_sms() -> ForwardDestination {
+        ForwardDestination::Sms { forward_number: "10000".into() }
+    }
+
+    #[test]
+    fn a_waiting_forward_goes_out_when_its_kind_of_connection_is_back() {
+        let now = SANE_EPOCH + 1_000_000;
+        let e = waiting_entry(now - 600, 0);
+        let http = rule(true, webhook());
+        let sms = rule(true, by_sms());
+        // Offline: wait. Online: try. Each destination looks at its own kind of connection.
+        assert_eq!(pending_step(&e, now, true, Some(&http), true, false), PendingStep::Wait);
+        assert_eq!(pending_step(&e, now, true, Some(&http), false, true), PendingStep::Try);
+        assert_eq!(pending_step(&e, now, true, Some(&sms), false, true), PendingStep::Wait);
+        assert_eq!(pending_step(&e, now, true, Some(&sms), true, false), PendingStep::Try);
+    }
+
+    #[test]
+    fn a_waiting_forward_is_given_up_when_it_can_no_longer_be_sent() {
+        let now = SANE_EPOCH + 1_000_000;
+        let e = waiting_entry(now - 600, 0);
+        let http = rule(true, webhook());
+        let gave_up = |s: PendingStep| matches!(s, PendingStep::GiveUp(_));
+        assert!(gave_up(pending_step(&e, now, false, Some(&http), true, true)), "forwarding off");
+        assert!(gave_up(pending_step(&e, now, true, None, true, true)), "rule deleted");
+        assert!(gave_up(pending_step(&e, now, true, Some(&rule(false, webhook())), true, true)), "rule off");
+        // A day old: given up, online or not. Just under a day: still sent.
+        let old = waiting_entry(now - PENDING_MAX_AGE_SECS - 1, 0);
+        assert!(gave_up(pending_step(&old, now, true, Some(&http), true, true)));
+        assert!(gave_up(pending_step(&old, now, true, Some(&http), false, false)));
+        let almost = waiting_entry(now - PENDING_MAX_AGE_SECS + 60, 0);
+        assert_eq!(pending_step(&almost, now, true, Some(&http), true, true), PendingStep::Try);
+    }
+
+    #[test]
+    fn a_wrong_clock_neither_drops_nor_stalls_a_waiting_forward() {
+        let http = rule(true, webhook());
+        let now = SANE_EPOCH + 1_000_000;
+        // Stamped in 1970, before the router knew the time: not "decades old", it is sent.
+        let boot = waiting_entry(120, 0);
+        assert_eq!(pending_step(&boot, now, true, Some(&http), true, true), PendingStep::Try);
+        // next_try within the backoff range holds it back ...
+        let soon = waiting_entry(now - 600, now + 300);
+        assert_eq!(pending_step(&soon, now, true, Some(&http), true, true), PendingStep::Wait);
+        // ... one far in the future (the clock went back) does not.
+        let far = waiting_entry(now - 600, now + 100_000);
+        assert_eq!(pending_step(&far, now, true, Some(&http), true, true), PendingStep::Try);
+    }
+
+    /// The whole path against a local listener: nothing while offline, a server error keeps
+    /// the forward waiting with a backoff, the next good answer sends it, and a refusal that
+    /// will not change drops it.
+    #[test]
+    fn waiting_forwards_are_sent_through_the_real_path() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/hook", listener.local_addr().unwrap());
+        let (seen_tx, seen_rx) = mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            for status in [500, 200, 401] {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                // Headers, then the body Content-Length announces.
+                loop {
+                    let n = s.read(&mut buf).unwrap();
+                    req.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&req).to_string();
+                    if let Some(head_end) = text.find("\r\n\r\n") {
+                        let len = text.to_ascii_lowercase().split("content-length:").nth(1)
+                            .and_then(|v| v.lines().next()).and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+                        if req.len() >= head_end + 4 + len || n == 0 {
+                            break;
+                        }
+                    } else if n == 0 {
+                        break;
+                    }
+                }
+                seen_tx.send(String::from_utf8_lossy(&req).to_string()).unwrap();
+                write!(s, "HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            }
+        });
+
+        let fwd = SmsForwarder::new();
+        {
+            let mut c = fwd.config.lock().unwrap();
+            c.enabled = true;
+            c.rules = vec![rule(true, ForwardDestination::Webhook { url, method: "POST".into(), headers: vec![] })];
+            let mut s = fwd.state.lock().unwrap();
+            s.log = vec![waiting_entry(now_ts() - 100, 0)];
+        }
+        let entry = |i: usize| fwd.state.lock().unwrap().log[i].clone();
+
+        // Offline: nothing is sent, nothing changes.
+        fwd.wan_connected.store(false, Ordering::Relaxed);
+        fwd.flush_pending();
+        assert!(entry(0).pending && entry(0).retries == 0);
+        assert!(seen_rx.try_recv().is_err(), "no request while offline");
+
+        // Online, the server answers 500: still waiting, with a backoff.
+        fwd.wan_connected.store(true, Ordering::Relaxed);
+        fwd.flush_pending();
+        let e = entry(0);
+        assert!(e.pending && !e.success && e.retries == 1 && e.next_try > now_ts(), "{:?}", e.error);
+        assert!(e.error.as_deref().unwrap().contains("will try again"));
+        let first = seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(first.contains("code 1234"), "the message text is in the request");
+
+        // Not due yet: no second request.
+        fwd.flush_pending();
+        assert_eq!(entry(0).retries, 1);
+        assert!(seen_rx.try_recv().is_err());
+
+        // Due, the server answers 200: sent.
+        fwd.state.lock().unwrap().log[0].next_try = 0;
+        fwd.flush_pending();
+        let e = entry(0);
+        assert!(e.success && !e.pending && e.error.is_none());
+        seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!fwd.has_pending());
+
+        // Another one, the server answers 401: dropped, not retried for ever.
+        fwd.state.lock().unwrap().log.push(waiting_entry(now_ts() - 50, 0));
+        fwd.flush_pending();
+        let e = entry(1);
+        assert!(!e.pending && !e.success && e.error.as_deref().unwrap().contains("401"), "{:?}", e.error);
+        assert!(!fwd.has_pending());
+    }
+
+    #[test]
+    fn backoff_grows_and_then_stays() {
+        assert_eq!(pending_backoff(0), 60);
+        assert_eq!(pending_backoff(1), 60);
+        assert_eq!(pending_backoff(2), 120);
+        assert_eq!(pending_backoff(5), 900);
+        assert_eq!(pending_backoff(500), 900);
+    }
+
+    #[test]
+    fn only_http_failures_that_can_pass_wait_for_later() {
+        let timeout = "telegram: connection timed out (failed after 3 retries)";
+        assert!(waits_after_failure(&webhook(), timeout));
+        assert!(!waits_after_failure(&webhook(), "webhook: HTTP 401 (permanent error)"));
+        // By SMS: never repeated later, whatever the failure.
+        assert!(!waits_after_failure(&by_sms(), timeout));
+    }
+
+    #[test]
+    fn state_files_from_older_versions_still_load_and_plain_entries_look_the_same() {
+        let old = r#"{"last_forwarded_id":5,"log":[{"timestamp":1,"sms_id":5,"sender":"a","content_preview":"b","rule_name":"r","destination_type":"telegram","success":false,"error":"no internet connection (permanent error)","rule_id":1,"content":"b","date":""}]}"#;
+        let state: ForwardState = serde_json::from_str(old).unwrap();
+        assert!(!state.log[0].pending, "an old failure is not picked up as waiting");
+        // An entry that is not waiting serializes without the new fields.
+        let out = serde_json::to_string(&state.log[0]).unwrap();
+        assert!(!out.contains("pending") && !out.contains("retries") && !out.contains("next_try"));
+        // A waiting one keeps them across a restart.
+        let w = waiting_entry(SANE_EPOCH + 5, SANE_EPOCH + 65);
+        let back: ForwardLogEntry = serde_json::from_str(&serde_json::to_string(&w).unwrap()).unwrap();
+        assert!(back.pending && back.next_try == SANE_EPOCH + 65);
+    }
 
     #[test]
     fn plain_numbers_that_look_like_hex_are_not_decoded() {
