@@ -5,16 +5,21 @@ import {
   CheckCircle2,
   Download,
   FileCode2,
+  Gauge,
+  Network,
+  Pause,
   Play,
   RefreshCw,
   RotateCcw,
   Save,
+  Search,
   Shield,
   Square,
   Terminal,
   Trash2,
   Upload,
   Waypoints,
+  X,
   Zap,
 } from 'lucide-react'
 import { api, requestRaw, uploadBinary } from '../lib/api'
@@ -103,6 +108,47 @@ type ProxyGroup = {
 type ProxyData = {
   groups: ProxyGroup[]
   count: number
+  delays?: Record<string, number>
+  mode?: string | null
+}
+
+type ConnectionItem = {
+  id: string
+  target: string
+  host: string
+  destination_ip: string
+  destination_port: string
+  source_ip: string
+  network: string
+  conn_type: string
+  rule: string
+  rule_payload: string
+  chains: string[]
+  upload: number
+  download: number
+  start: string
+}
+
+type ConnectionsData = {
+  download_total: number
+  upload_total: number
+  memory: number
+  total_count: number
+  connections: ConnectionItem[]
+}
+
+const RUNTIME_MODES: { value: 'rule' | 'global' | 'direct'; label: string }[] = [
+  { value: 'rule', label: '规则 Rule' },
+  { value: 'global', label: '全局 Global' },
+  { value: 'direct', label: '直连 Direct' },
+]
+
+function delayBadgeClass(ms: number | null | undefined): string {
+  if (ms == null) return 'text-slate-400'
+  if (ms === 0) return 'text-red-500'
+  if (ms < 150) return 'text-emerald-600 dark:text-emerald-400'
+  if (ms < 400) return 'text-amber-600 dark:text-amber-400'
+  return 'text-red-500 dark:text-red-400'
 }
 
 const DEFAULT_VERSION = 'v1.19.32'
@@ -130,12 +176,25 @@ export default function MihomoPage() {
   const [logsBusy, setLogsBusy] = useState(false)
   const [capsBusy, setCapsBusy] = useState(false)
   const [proxyBusy, setProxyBusy] = useState('')
+  const [delayBusy, setDelayBusy] = useState('')
+  const [localDelays, setLocalDelays] = useState<Record<string, number | null>>({})
+  const [modeBusy, setModeBusy] = useState(false)
+  const [connOpen, setConnOpen] = useState(false)
+  const [connLive, setConnLive] = useState(true)
+  const [connFilter, setConnFilter] = useState('')
+  const [connBusy, setConnBusy] = useState('')
   const [confirmTransparent, setConfirmTransparent] = useState(false)
   const [confirmPanic, setConfirmPanic] = useState(false)
   const [installFile, setInstallFile] = useState<File | null>(null)
   const [installVersion, setInstallVersion] = useState(DEFAULT_VERSION)
   const [installSha, setInstallSha] = useState(DEFAULT_SHA)
   const [uploadPct, setUploadPct] = useState<number | null>(null)
+
+  const connPoll = usePolledData<ConnectionsData>(
+    () => api.get('/api/mihomo/connections'),
+    3000,
+    !!statusPoll.data?.running && connOpen && connLive,
+  )
 
   const refreshSettings = async () => {
     try {
@@ -252,6 +311,102 @@ export default function MihomoPage() {
       setProxyBusy('')
     }
   }
+
+  const testGroupDelay = async (group: ProxyGroup) => {
+    setDelayBusy(`group:${group.name}`)
+    try {
+      const res = await api.post<{ group: string; delays: Record<string, number> }>(
+        '/api/mihomo/proxies/delay',
+        { group: group.name, timeout_ms: 5000 },
+      )
+      const returned = res?.delays ?? {}
+      const patch: Record<string, number | null> = {}
+      for (const node of group.all) {
+        const ms = returned[node]
+        patch[node] = typeof ms === 'number' && ms > 0 ? ms : 0
+      }
+      setLocalDelays((prev) => ({ ...prev, ...patch }))
+      const okCount = Object.values(patch).filter((v) => v && v > 0).length
+      toast.success(`${group.name} 测速完成（${okCount}/${group.all.length} 可达）`)
+      await proxiesPoll.refresh()
+    } catch (e: any) {
+      toast.error(e.message)
+    } finally {
+      setDelayBusy('')
+    }
+  }
+
+  const testNodeDelay = async (name: string) => {
+    setDelayBusy(`node:${name}`)
+    try {
+      const res = await api.post<{ name: string; delay: number | null; error: string | null }>(
+        '/api/mihomo/proxies/delay',
+        { name, timeout_ms: 5000 },
+      )
+      const ms = typeof res?.delay === 'number' && res.delay > 0 ? res.delay : 0
+      setLocalDelays((prev) => ({ ...prev, [name]: ms }))
+      if (ms > 0) toast.success(`${name}：${ms} ms`)
+      else toast.error(`${name}：${res?.error || '测速超时'}`)
+    } catch (e: any) {
+      toast.error(e.message)
+    } finally {
+      setDelayBusy('')
+    }
+  }
+
+  const switchRuntimeMode = async (mode: 'rule' | 'global' | 'direct') => {
+    setModeBusy(true)
+    try {
+      await api.put('/api/mihomo/mode', { mode })
+      toast.success(`运行模式已切换为 ${mode}`)
+      await proxiesPoll.refresh()
+    } catch (e: any) {
+      toast.error(e.message)
+    } finally {
+      setModeBusy(false)
+    }
+  }
+
+  const closeConnection = async (id?: string) => {
+    setConnBusy(id ?? 'all')
+    try {
+      await api.delete('/api/mihomo/connections', id ? { id } : undefined)
+      toast.success(id ? '连接已断开' : '已断开全部活跃连接')
+      await connPoll.refresh()
+    } catch (e: any) {
+      toast.error(e.message)
+    } finally {
+      setConnBusy('')
+    }
+  }
+
+  const mergedDelays = useMemo(() => {
+    const out: Record<string, number | null> = {}
+    if (proxyData?.delays) {
+      for (const [k, v] of Object.entries(proxyData.delays)) {
+        out[k] = v
+      }
+    }
+    for (const [k, v] of Object.entries(localDelays)) {
+      out[k] = v
+    }
+    return out
+  }, [proxyData?.delays, localDelays])
+
+  const filteredConnections = useMemo(() => {
+    const list = connPoll.data?.connections ?? []
+    const q = connFilter.trim().toLowerCase()
+    if (!q) return list
+    return list.filter((c) => {
+      return (
+        c.target.toLowerCase().includes(q) ||
+        c.source_ip.toLowerCase().includes(q) ||
+        c.rule.toLowerCase().includes(q) ||
+        c.rule_payload.toLowerCase().includes(q) ||
+        c.chains.some((ch) => ch.toLowerCase().includes(q))
+      )
+    })
+  }, [connPoll.data?.connections, connFilter])
 
   const clearSafeMode = () =>
     run('safe', async () => {
@@ -506,14 +661,21 @@ export default function MihomoPage() {
                 <option value="redirect">仅 REDIRECT</option>
               </Select>
             </Field>
-            <Field label="REDIRECT 下阻断 QUIC" inline hint="避免 UDP/443 绕过代理">
+            <Field label="开机自启" inline hint="冷重启等待 WAN 与时钟同步后自动拉起">
+              <Toggle
+                checked={!!settings?.autostart}
+                onChange={toggleAutostart}
+                disabled={!installed}
+              />
+            </Field>
+            <Field label="阻断 QUIC（UDP 443）" inline hint="避免浏览器/App 通过 QUIC 绕过透明代理">
               <Toggle
                 checked={!!settings?.block_quic}
                 onChange={(v) => void updateSettings({ block_quic: v }, v ? '已开启 QUIC 阻断' : '已关闭 QUIC 阻断')}
                 disabled={!installed}
               />
             </Field>
-            <Field label="REDIRECT 下阻断 IPv6" inline hint="默认直连；开启后可能影响局域网 IPv6">
+            <Field label="阻断 LAN IPv6 转发" inline hint="避免双栈客户端绕过 IPv4 TUN / 出现分流异常">
               <Toggle
                 checked={!!settings?.block_ipv6}
                 onChange={(v) => void updateSettings({ block_ipv6: v }, v ? '已开启 IPv6 阻断' : '已关闭 IPv6 阻断')}
@@ -533,21 +695,45 @@ export default function MihomoPage() {
         title="代理组 / 节点"
         icon={<Waypoints size={17} />}
         extra={
-          <Button
-            size="sm"
-            variant="ghost"
-            icon={<RefreshCw size={13} />}
-            loading={proxiesPoll.loading}
-            disabled={!running}
-            onClick={() => void proxiesPoll.refresh()}
-          >
-            刷新
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            {running && (
+              <div className="inline-flex rounded-lg bg-slate-100 p-0.5 dark:bg-white/10">
+                {RUNTIME_MODES.map((m) => {
+                  const active = (proxyData?.mode ?? 'rule') === m.value
+                  return (
+                    <button
+                      key={m.value}
+                      type="button"
+                      disabled={modeBusy}
+                      onClick={() => void switchRuntimeMode(m.value)}
+                      className={`rounded-md px-2 py-1 text-xs font-medium transition ${
+                        active
+                          ? 'bg-white text-brand-600 shadow-xs dark:bg-slate-800 dark:text-brand-400'
+                          : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white'
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+            <Button
+              size="sm"
+              variant="ghost"
+              icon={<RefreshCw size={13} />}
+              loading={proxiesPoll.loading}
+              disabled={!running}
+              onClick={() => void proxiesPoll.refresh()}
+            >
+              刷新
+            </Button>
+          </div>
         }
       >
         {!running ? (
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            启动 mihomo 后可以在这里切换代理组的节点。
+            启动 mihomo 后可以在这里切换运行模式、测速并选择代理组节点。
           </p>
         ) : proxiesPoll.loading && !proxyData ? (
           <Spinner text="加载代理组…" />
@@ -564,39 +750,229 @@ export default function MihomoPage() {
                 group.now && !group.all.includes(group.now)
                   ? [group.now, ...group.all]
                   : group.all
+              const isGroupTesting = delayBusy === `group:${group.name}`
               return (
                 <div
                   key={group.name}
                   className="rounded-xl border border-slate-200/70 bg-slate-50/60 p-3 dark:border-white/5 dark:bg-white/5"
                 >
-                  <div className="mb-2 flex flex-wrap items-center gap-2">
+                  <div className="mb-2.5 flex flex-wrap items-center gap-2">
                     <span className="font-mono text-sm font-medium text-slate-800 dark:text-slate-100">
                       {group.name}
                     </span>
                     <Badge tone={group.selectable ? 'brand' : 'slate'}>{group.type || 'unknown'}</Badge>
+                    {group.now && (
+                      <Badge tone="green">
+                        当前：{group.now}
+                        {mergedDelays[group.now] && mergedDelays[group.now]! > 0
+                          ? ` · ${mergedDelays[group.now]} ms`
+                          : ''}
+                      </Badge>
+                    )}
                     <span className="text-xs text-slate-400">{group.all.length} 个节点</span>
-                  </div>
-                  {group.selectable ? (
-                    <Select
-                      value={group.now ?? ''}
-                      onChange={(e) => void selectProxy(group.name, e.target.value)}
-                      disabled={proxyBusy === group.name}
-                    >
-                      <option value="">-- 选择节点 --</option>
-                      {options.map((name) => (
-                        <option key={name} value={name}>
-                          {name}
-                        </option>
-                      ))}
-                    </Select>
-                  ) : (
-                    <div className="text-xs text-slate-500 dark:text-slate-400">
-                      当前：{group.now || '--'}（该组类型不支持手动切换）
+                    <div className="ml-auto">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        icon={<Gauge size={13} />}
+                        loading={isGroupTesting}
+                        disabled={!!delayBusy}
+                        onClick={() => void testGroupDelay(group)}
+                      >
+                        一键测速
+                      </Button>
                     </div>
-                  )}
+                  </div>
+                  <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                    {options.map((name) => {
+                      const active = group.now === name
+                      const ms = mergedDelays[name]
+                      const isNodeTesting = delayBusy === `node:${name}`
+                      return (
+                        <div
+                          key={name}
+                          className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-xs transition ${
+                            active
+                              ? 'border-brand-500/70 bg-brand-50/80 text-brand-900 dark:border-brand-400/50 dark:bg-brand-500/15 dark:text-brand-100'
+                              : 'border-slate-200/80 bg-white/80 text-slate-700 hover:border-slate-300 dark:border-white/10 dark:bg-surface-900/60 dark:text-slate-200'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            disabled={!group.selectable || proxyBusy === group.name}
+                            onClick={() => group.selectable && void selectProxy(group.name, name)}
+                            className={`min-w-0 flex-1 truncate text-left font-medium ${
+                              group.selectable ? 'cursor-pointer' : 'cursor-default'
+                            }`}
+                            title={name}
+                          >
+                            {name}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!!delayBusy}
+                            onClick={() => void testNodeDelay(name)}
+                            className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[11px] hover:bg-slate-200/60 dark:hover:bg-white/10 ${delayBadgeClass(
+                              ms,
+                            )}`}
+                            title="点击测试该节点延迟"
+                          >
+                            {isNodeTesting
+                              ? '…'
+                              : ms == null
+                                ? '测速'
+                                : ms === 0
+                                  ? '超时'
+                                  : `${ms} ms`}
+                          </button>
+                        </div>
+                      )
+                    })}
+                  </div>
                 </div>
               )
             })}
+          </div>
+        )}
+      </Card>
+
+      <Card
+        title="活跃连接"
+        icon={<Network size={17} />}
+        extra={
+          <div className="flex flex-wrap items-center gap-2">
+            {running && connOpen && (
+              <>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  icon={connLive ? <Pause size={13} /> : <Play size={13} />}
+                  onClick={() => setConnLive((v) => !v)}
+                >
+                  {connLive ? '暂停刷新' : '恢复刷新'}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  icon={<RefreshCw size={13} />}
+                  loading={connPoll.loading}
+                  onClick={() => void connPoll.refresh()}
+                >
+                  刷新
+                </Button>
+                <Button
+                  size="sm"
+                  variant="danger"
+                  icon={<Trash2 size={13} />}
+                  loading={connBusy === 'all'}
+                  disabled={!connPoll.data?.total_count}
+                  onClick={() => void closeConnection()}
+                >
+                  断开全部
+                </Button>
+              </>
+            )}
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={!running}
+              onClick={() => {
+                const next = !connOpen
+                setConnOpen(next)
+                if (next) void connPoll.refresh()
+              }}
+            >
+              {connOpen ? '收起' : '展开监控'}
+            </Button>
+          </div>
+        }
+      >
+        {!running ? (
+          <p className="text-sm text-slate-500 dark:text-slate-400">
+            启动 mihomo 后可以实时查看和断开活跃连接。
+          </p>
+        ) : !connOpen ? (
+          <p className="text-sm text-slate-500 dark:text-slate-400">
+            点击右上角「展开监控」按需拉取活跃连接（每 3 秒自动刷新，收起时不消耗路由器资源）。
+          </p>
+        ) : (
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500 dark:text-slate-400">
+              <Badge tone="brand">连接数 {connPoll.data?.total_count ?? 0}</Badge>
+              <span>↑ {fmtBytes(connPoll.data?.upload_total ?? 0)}</span>
+              <span>↓ {fmtBytes(connPoll.data?.download_total ?? 0)}</span>
+              <div className="relative ml-auto min-w-[200px] flex-1 sm:max-w-xs">
+                <Search
+                  size={13}
+                  className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-slate-400"
+                />
+                <Input
+                  value={connFilter}
+                  onChange={(e) => setConnFilter(e.target.value)}
+                  placeholder="过滤域名 / IP / 规则 / 节点…"
+                  className="pl-7 text-xs"
+                />
+              </div>
+            </div>
+            {connPoll.error ? (
+              <ErrorBox error={connPoll.error} onRetry={() => void connPoll.refresh()} />
+            ) : !filteredConnections.length ? (
+              <p className="py-4 text-center text-xs text-slate-400">
+                {connFilter.trim() ? '没有匹配的活跃连接' : '当前无活跃连接'}
+              </p>
+            ) : (
+              <div className="max-h-96 overflow-auto rounded-xl border border-slate-200/70 dark:border-white/10">
+                <table className="w-full text-left text-xs">
+                  <thead className="sticky top-0 bg-slate-100/95 text-[11px] text-slate-500 backdrop-blur dark:bg-slate-900/95 dark:text-slate-400">
+                    <tr>
+                      <th className="px-2.5 py-2 font-medium">目标</th>
+                      <th className="px-2 py-2 font-medium">协议 / 来源</th>
+                      <th className="px-2 py-2 font-medium">命中规则</th>
+                      <th className="px-2 py-2 font-medium">出口链路</th>
+                      <th className="px-2 py-2 text-right font-medium">流量</th>
+                      <th className="px-2 py-2 text-right font-medium">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-white/5">
+                    {filteredConnections.map((c) => (
+                      <tr
+                        key={c.id}
+                        className="hover:bg-slate-50/80 dark:hover:bg-white/5"
+                      >
+                        <td className="max-w-[220px] truncate px-2.5 py-1.5 font-mono text-[11px] text-slate-800 dark:text-slate-100" title={c.target}>
+                          {c.target || '--'}
+                        </td>
+                        <td className="whitespace-nowrap px-2 py-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                          <span className="uppercase">{c.network || '-'}</span>
+                          {c.source_ip ? ` · ${c.source_ip}` : ''}
+                        </td>
+                        <td className="max-w-[160px] truncate px-2 py-1.5 text-[11px] text-slate-600 dark:text-slate-300" title={`${c.rule}${c.rule_payload ? `(${c.rule_payload})` : ''}`}>
+                          {c.rule}
+                          {c.rule_payload ? `(${c.rule_payload})` : ''}
+                        </td>
+                        <td className="max-w-[160px] truncate px-2 py-1.5 font-mono text-[11px] text-brand-600 dark:text-brand-400" title={[...c.chains].reverse().join(' → ')}>
+                          {[...c.chains].reverse().join(' → ') || '--'}
+                        </td>
+                        <td className="whitespace-nowrap px-2 py-1.5 text-right font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                          ↑{fmtBytes(c.upload)} ↓{fmtBytes(c.download)}
+                        </td>
+                        <td className="whitespace-nowrap px-2 py-1.5 text-right">
+                          <button
+                            type="button"
+                            disabled={connBusy === c.id}
+                            onClick={() => void closeConnection(c.id)}
+                            className="inline-flex rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-500/15 dark:hover:text-red-400"
+                            title="断开该连接"
+                          >
+                            <X size={13} />
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         )}
       </Card>

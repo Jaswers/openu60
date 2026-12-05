@@ -89,6 +89,90 @@ pub fn proxy_select(state: &AppState, body: &[u8]) -> (u16, Value) {
     }
 }
 
+pub fn proxy_delay(state: &AppState, body: &[u8]) -> (u16, Value) {
+    let parsed: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(_) => return error(400, "invalid JSON"),
+    };
+    let url = parsed["url"].as_str();
+    let timeout_ms = parsed["timeout_ms"]
+        .as_u64()
+        .map(|v| v.min(15_000) as u32)
+        .unwrap_or(5_000);
+    if let Some(group) = parsed["group"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        if group.len() > 256 {
+            return error(400, "invalid group");
+        }
+        return match state.mihomo.group_delay(group, url, timeout_ms) {
+            Ok(v) => ok(v),
+            Err(e) => map_op_error(e),
+        };
+    }
+    if let Some(name) = parsed["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        if name.len() > 256 {
+            return error(400, "invalid name");
+        }
+        return match state.mihomo.proxy_delay(name, url, timeout_ms) {
+            Ok(v) => ok(v),
+            Err(e) => map_op_error(e),
+        };
+    }
+    error(400, "missing group or name")
+}
+
+pub fn mode_get(state: &AppState) -> (u16, Value) {
+    match state.mihomo.mode_get() {
+        Ok(v) => ok(v),
+        Err(e) => map_op_error(e),
+    }
+}
+
+pub fn mode_set(state: &AppState, body: &[u8]) -> (u16, Value) {
+    let parsed: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(_) => return error(400, "invalid JSON"),
+    };
+    let mode = parsed["mode"].as_str().unwrap_or("");
+    match state.mihomo.mode_set(mode) {
+        Ok(v) => ok(v),
+        Err(e) => {
+            if e.contains("mode must be") {
+                error(400, e)
+            } else {
+                map_op_error(e)
+            }
+        }
+    }
+}
+
+pub fn connections(state: &AppState) -> (u16, Value) {
+    match state.mihomo.connections() {
+        Ok(v) => ok(v),
+        Err(e) => map_op_error(e),
+    }
+}
+
+pub fn connections_close(state: &AppState, body: &[u8]) -> (u16, Value) {
+    let id = if body.is_empty() {
+        None
+    } else {
+        match serde_json::from_slice::<Value>(body) {
+            Ok(v) => v["id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+            Err(_) => return error(400, "invalid JSON"),
+        }
+    };
+    match state.mihomo.close_connections(id.as_deref()) {
+        Ok(v) => ok(v),
+        Err(e) => {
+            if e.contains("invalid connection id") {
+                error(400, e)
+            } else {
+                map_op_error(e)
+            }
+        }
+    }
+}
+
 pub fn config_get(state: &AppState) -> (u16, Value) {
     match state.mihomo.config_get() {
         Ok(v) => ok(v),

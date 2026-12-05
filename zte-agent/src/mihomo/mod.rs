@@ -1012,6 +1012,9 @@ impl MihomoManager {
             }
             if settings.autostart && binary::installed() {
                 if self.wait_for_wan(Duration::from_secs(300)) {
+                    // Cold boot resets RTC on some firmwares (e.g. CN B31 to 2025-01-04).
+                    // Sync SNTP first so TLS proxy certificates verify cleanly on startup.
+                    let _ = crate::clock::wait_and_sync(Duration::from_secs(45));
                     if let Err(e) = self.start() {
                         self.set_error(format!("autostart failed: {e}"));
                     }
@@ -1289,7 +1292,19 @@ impl MihomoManager {
             "/proxies",
             std::time::Duration::from_secs(5),
         )?;
-        Ok(proxies::build_proxy_groups(&value))
+        let mut out = proxies::build_proxy_groups(&value);
+        let mode = controller::get_json(
+            port,
+            &secret,
+            "/configs",
+            std::time::Duration::from_secs(3),
+        )
+        .ok()
+        .and_then(|cfg| cfg["mode"].as_str().map(|s| s.to_ascii_lowercase()));
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("mode".to_string(), json!(mode));
+        }
+        Ok(out)
     }
 
     pub fn select_proxy(&self, group: &str, name: &str) -> Result<Value, String> {
@@ -1305,9 +1320,140 @@ impl MihomoManager {
         self.proxies()
     }
 
+    pub fn proxy_delay(
+        &self,
+        name: &str,
+        url: Option<&str>,
+        timeout_ms: u32,
+    ) -> Result<Value, String> {
+        let (port, secret) = self.controller_auth()?;
+        let test_url = sanitize_delay_url(url)?;
+        let timeout_ms = timeout_ms.clamp(500, 15_000);
+        let path = format!(
+            "/proxies/{}/delay?timeout={}&url={}",
+            controller::encode_path_segment(name),
+            timeout_ms,
+            controller::encode_path_segment(test_url)
+        );
+        let http_timeout = Duration::from_millis(timeout_ms as u64 + 3_000);
+        let (status, value) = controller::get_json_status(port, &secret, &path, http_timeout)?;
+        if (200..300).contains(&status) {
+            let delay = value["delay"].as_u64().filter(|&d| d > 0);
+            Ok(json!({ "name": name, "delay": delay, "error": Value::Null }))
+        } else {
+            let msg = value["message"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("timeout or error (HTTP {status})"));
+            Ok(json!({ "name": name, "delay": Value::Null, "error": msg }))
+        }
+    }
+
+    pub fn group_delay(
+        &self,
+        group: &str,
+        url: Option<&str>,
+        timeout_ms: u32,
+    ) -> Result<Value, String> {
+        let (port, secret) = self.controller_auth()?;
+        let test_url = sanitize_delay_url(url)?;
+        let timeout_ms = timeout_ms.clamp(500, 15_000);
+        let path = format!(
+            "/group/{}/delay?timeout={}&url={}",
+            controller::encode_path_segment(group),
+            timeout_ms,
+            controller::encode_path_segment(test_url)
+        );
+        let http_timeout = Duration::from_millis(timeout_ms as u64 + 5_000);
+        let (status, value) = controller::get_json_status(port, &secret, &path, http_timeout)?;
+        if (200..300).contains(&status) {
+            let delays = if value.is_object() {
+                value
+            } else {
+                json!({})
+            };
+            Ok(json!({ "group": group, "delays": delays }))
+        } else {
+            let msg = value["message"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("group delay test failed (HTTP {status})"));
+            Err(msg)
+        }
+    }
+
+    pub fn mode_get(&self) -> Result<Value, String> {
+        let (port, secret) = self.controller_auth()?;
+        let cfg = controller::get_json(port, &secret, "/configs", Duration::from_secs(3))?;
+        let mode = cfg["mode"]
+            .as_str()
+            .unwrap_or("rule")
+            .to_ascii_lowercase();
+        Ok(json!({ "mode": mode }))
+    }
+
+    pub fn mode_set(&self, mode: &str) -> Result<Value, String> {
+        let normalized = mode.trim().to_ascii_lowercase();
+        if !matches!(normalized.as_str(), "rule" | "global" | "direct") {
+            return Err("mode must be rule, global, or direct".to_string());
+        }
+        let (port, secret) = self.controller_auth()?;
+        controller::patch_json(
+            port,
+            &secret,
+            "/configs",
+            &json!({ "mode": normalized }),
+            Duration::from_secs(5),
+        )?;
+        Ok(json!({ "mode": normalized }))
+    }
+
+    pub fn connections(&self) -> Result<Value, String> {
+        let (port, secret) = self.controller_auth()?;
+        let value = controller::get_json(port, &secret, "/connections", Duration::from_secs(4))?;
+        Ok(proxies::build_connections(&value, 200))
+    }
+
+    pub fn close_connections(&self, id: Option<&str>) -> Result<Value, String> {
+        let (port, secret) = self.controller_auth()?;
+        match id {
+            Some(id) => {
+                if id.is_empty()
+                    || id.len() > 128
+                    || !id
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                {
+                    return Err("invalid connection id".to_string());
+                }
+                let path = format!("/connections/{}", controller::encode_path_segment(id));
+                controller::delete_request(port, &secret, &path, Duration::from_secs(5))?;
+                Ok(json!({ "closed": id }))
+            }
+            None => {
+                controller::delete_request(port, &secret, "/connections", Duration::from_secs(5))?;
+                Ok(json!({ "closed": "all" }))
+            }
+        }
+    }
+
     pub fn settings_json_for_api(&self) -> Value {
         self.settings_json_snapshot()
     }
+}
+
+fn sanitize_delay_url(url: Option<&str>) -> Result<&str, String> {
+    const DEFAULT_URL: &str = "http://www.gstatic.com/generate_204";
+    let Some(raw) = url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(DEFAULT_URL);
+    };
+    if raw.len() > 256 || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("invalid delay test url".to_string());
+    }
+    if !(raw.starts_with("http://") || raw.starts_with("https://")) {
+        return Err("delay test url must start with http:// or https://".to_string());
+    }
+    Ok(raw)
 }
 
 fn internal_save(settings: &MihomoSettings) -> Result<(), String> {

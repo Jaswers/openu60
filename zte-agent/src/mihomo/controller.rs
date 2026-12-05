@@ -106,6 +106,78 @@ pub fn put_json(
     serde_json::from_slice(&bytes).map_err(|e| format!("parse {path}: {e}"))
 }
 
+pub fn get_json_status(
+    port: u16,
+    secret: &str,
+    path: &str,
+    timeout: Duration,
+) -> Result<(u16, Value), String> {
+    let url = format!("http://127.0.0.1:{port}{path}");
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let mut response = client
+        .get(&url)
+        .header("Authorization", &format!("Bearer {secret}"))
+        .call()
+        .map_err(|e| format!("GET {path}: {e}"))?;
+    let status = response.status().as_u16();
+    let bytes = response
+        .body_mut()
+        .read_to_vec()
+        .map_err(|e| format!("read {path}: {e}"))?;
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    };
+    Ok((status, value))
+}
+
+pub fn patch_json(
+    port: u16,
+    secret: &str,
+    path: &str,
+    body: &Value,
+    timeout: Duration,
+) -> Result<Value, String> {
+    let url = format!("http://127.0.0.1:{port}{path}");
+    let mut response = agent(timeout)
+        .patch(&url)
+        .header("Authorization", &format!("Bearer {secret}"))
+        .header("Content-Type", "application/json")
+        .send(body.to_string().as_bytes())
+        .map_err(|e| format!("PATCH {path}: {e}"))?;
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(format!("PATCH {path}: HTTP {status}"));
+    }
+    let bytes = response
+        .body_mut()
+        .read_to_vec()
+        .map_err(|e| format!("read {path}: {e}"))?;
+    if bytes.is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice(&bytes).map_err(|e| format!("parse {path}: {e}"))
+}
+
+pub fn delete_request(port: u16, secret: &str, path: &str, timeout: Duration) -> Result<(), String> {
+    let url = format!("http://127.0.0.1:{port}{path}");
+    let response = agent(timeout)
+        .delete(&url)
+        .header("Authorization", &format!("Bearer {secret}"))
+        .call()
+        .map_err(|e| format!("DELETE {path}: {e}"))?;
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(format!("DELETE {path}: HTTP {status}"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::encode_path_segment;
