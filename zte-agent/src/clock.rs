@@ -26,7 +26,13 @@ use crate::ubus;
 
 const FILE: &str = "/data/openu60/time.json";
 const TZDATA: &str = "/usr/lib/lua/luci/sys/zoneinfo/tzdata.lua";
-const SERVERS: [&str; 4] = ["ntp.aliyun.com", "time.apple.com", "pool.ntp.org", "time.cloudflare.com"];
+const SERVERS: [&str; 5] = [
+    "ntp.aliyun.com",
+    "ntp.tencent.com",
+    "time.apple.com",
+    "pool.ntp.org",
+    "time.cloudflare.com",
+];
 const SYNC_EVERY: Duration = Duration::from_secs(6 * 3600);
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
@@ -70,6 +76,10 @@ impl Default for Settings {
 static SETTINGS: LazyLock<Mutex<Settings>> = LazyLock::new(|| {
     Mutex::new(std::fs::read(FILE).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default())
 });
+
+/// Serialize SNTP syncs so concurrent callers (boot timer + Mihomo autostart)
+/// never step the wall clock over each other.
+static SYNC_LOCK: Mutex<()> = Mutex::new(());
 
 /// IANA name (spaces as underscores) → POSIX TZ rule, from the firmware's LuCI table.
 static ZONES: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
@@ -309,20 +319,25 @@ fn set_clock(unix: f64) -> Result<(), String> {
     if r == 0 { Ok(()) } else { Err(format!("clock_settime: {}", std::io::Error::last_os_error())) }
 }
 
-/// One SNTP query: the clock offset (server − local) in seconds.
+/// One SNTP query: returns the authoritative UTC Unix timestamp (seconds).
+/// Uses monotonic `Instant` for RTT so an external wall-clock step (NITZ/ntpclient)
+/// mid-flight can never corrupt the result.
 fn sntp(server: &str) -> Result<f64, String> {
     let addr = (server, 123).to_socket_addrs().map_err(|e| e.to_string())?.find(|a| a.is_ipv4()).ok_or("no IPv4 address")?;
     let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
     sock.set_read_timeout(Some(Duration::from_secs(3))).map_err(|e| e.to_string())?;
     let mut pkt = [0u8; 48];
     pkt[0] = 0x1B; // LI 0, version 3, client
-    let t0 = SystemTime::now();
+    let started = std::time::Instant::now();
     sock.send_to(&pkt, addr).map_err(|e| e.to_string())?;
     let mut buf = [0u8; 48];
     let (n, _) = sock.recv_from(&mut buf).map_err(|e| e.to_string())?;
-    let t3 = SystemTime::now();
+    let rtt = started.elapsed().as_secs_f64();
     if n < 48 || buf[1] == 0 || buf[0] & 0x07 != 4 {
         return Err("bad reply".into());
+    }
+    if rtt > 5.0 {
+        return Err("excessive RTT".into());
     }
     let secs = u32::from_be_bytes([buf[40], buf[41], buf[42], buf[43]]) as f64;
     let frac = u32::from_be_bytes([buf[44], buf[45], buf[46], buf[47]]) as f64 / 4_294_967_296.0;
@@ -330,19 +345,57 @@ fn sntp(server: &str) -> Result<f64, String> {
         return Err("empty timestamp".into());
     }
     let server_time = secs - 2_208_988_800.0 + frac;
-    let rtt = t3.duration_since(t0).map(|d| d.as_secs_f64()).unwrap_or(0.0);
-    let local = t3.duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
-    Ok(server_time + rtt / 2.0 - local)
+    if server_time < 1_700_000_000.0 {
+        return Err("implausible server timestamp".into());
+    }
+    Ok(server_time + rtt / 2.0)
+}
+
+/// True when the system clock is clearly unsynced (before 2026-01-01 or
+/// earlier than the last persisted SNTP sync).
+pub fn clock_looks_stale() -> bool {
+    let utc = now();
+    if utc < 1_767_225_600 {
+        return true;
+    }
+    let last = SETTINGS.lock().unwrap().last_sync;
+    last > 1_700_000_000 && utc + 60 < last
+}
+
+/// Ensure the system clock is plausible before TLS-dependent services
+/// (such as Mihomo transparent autostart) come up after a cold boot.
+pub fn wait_and_sync(timeout: Duration) -> bool {
+    if !clock_looks_stale() {
+        return true;
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if !clock_looks_stale() {
+            return true;
+        }
+        if sync() && !clock_looks_stale() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return !clock_looks_stale();
+        }
+        std::thread::sleep(Duration::from_secs(3));
+    }
 }
 
 /// Asks the servers in turn and steps the clock when it is off by more than a second.
-pub fn sync() {
+pub fn sync() -> bool {
+    let _guard = SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut err = String::new();
     for server in SERVERS {
         match sntp(server) {
-            Ok(off) => {
+            Ok(target) => {
+                let local = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0);
+                let off = target - local;
                 if off.abs() > 1.0 {
-                    let target = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0) + off;
                     if let Err(e) = set_clock(target) {
                         err = e;
                         continue;
@@ -354,7 +407,7 @@ pub fn sync() {
                 s.last_sync_server = server.to_string();
                 s.last_sync_error.clear();
                 save(&s);
-                return;
+                return true;
             }
             Err(e) => err = format!("{server}: {e}"),
         }
@@ -363,17 +416,30 @@ pub fn sync() {
     let mut s = SETTINGS.lock().unwrap();
     s.last_sync_error = err;
     save(&s);
+    false
 }
 
 pub fn start() {
     crate::system::spawn_named("clock-sync", || {
-        // Let the uplink come up after boot first.
-        std::thread::sleep(Duration::from_secs(90));
+        // Give the uplink a brief head start after boot, then retry quickly
+        // until the first sync succeeds instead of sleeping 6 hours on failure.
+        std::thread::sleep(Duration::from_secs(15));
+        let mut synced_once = false;
         loop {
-            if SETTINGS.lock().unwrap().time_auto {
-                sync();
+            let auto = SETTINGS.lock().unwrap().time_auto;
+            if auto && sync() {
+                synced_once = true;
             }
-            std::thread::sleep(SYNC_EVERY);
+            let wait = if !auto || synced_once {
+                if auto && clock_looks_stale() {
+                    Duration::from_secs(60)
+                } else {
+                    SYNC_EVERY
+                }
+            } else {
+                Duration::from_secs(15)
+            };
+            std::thread::sleep(wait);
         }
     });
 }

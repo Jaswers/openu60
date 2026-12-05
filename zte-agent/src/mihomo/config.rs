@@ -367,6 +367,7 @@ pub fn build_runtime(
             }
             apply_sniffer(root)?;
             apply_dns(root, settings, true)?;
+            prepend_ntp_direct_rule(root);
         }
         Mode::Redirect => {
             let tun = ensure_map(root, "tun")?;
@@ -377,6 +378,7 @@ pub fn build_runtime(
             }
             apply_sniffer(root)?;
             apply_dns(root, settings, true)?;
+            prepend_ntp_direct_rule(root);
         }
     }
 
@@ -384,6 +386,20 @@ pub fn build_runtime(
         serde_yaml_ng::to_string(&value).map_err(|e| format!("serialize runtime YAML: {e}"))?;
     let effective = extract_effective(&value, settings);
     Ok((text, effective))
+}
+
+fn prepend_ntp_direct_rule(root: &mut Mapping) {
+    let Some(rules) = root.get_mut(&key("rules")).and_then(|v| v.as_sequence_mut()) else {
+        return;
+    };
+    let already = rules.iter().any(|item| {
+        item.as_str()
+            .map(|s| s.eq_ignore_ascii_case("DST-PORT,123,DIRECT"))
+            .unwrap_or(false)
+    });
+    if !already {
+        rules.insert(0, YamlValue::from("DST-PORT,123,DIRECT"));
+    }
 }
 
 fn apply_sniffer(root: &mut Mapping) -> Result<(), String> {
@@ -694,8 +710,9 @@ dns:
         assert_eq!(v["dns"]["listen"].as_str(), Some("127.0.0.1:1053"));
         assert_eq!(v["dns"]["nameserver"][0].as_str(), Some("9.9.9.9"));
         assert_eq!(v["proxies"][0]["name"].as_str(), Some("node-a"));
+        assert_eq!(v["rules"][0].as_str(), Some("DST-PORT,123,DIRECT"));
         assert_eq!(
-            v["rules"][0].as_str(),
+            v["rules"][1].as_str(),
             Some("DOMAIN-SUFFIX,example.com,PROXY")
         );
         assert_eq!(effective.dns_port, 1053);
@@ -779,5 +796,24 @@ dns:
         assert_eq!(parse_listen_port("[::1]:1053"), Some(1053));
         assert_eq!(parse_listen_port("localhost:5353"), Some(5353));
         assert_eq!(parse_listen_port("bad"), None);
+    }
+
+    #[test]
+    fn transparent_runtime_prepends_ntp_direct_once() {
+        let user = "proxies: []\nrules:\n  - MATCH,PROXY\n";
+        let (runtime, _) = build_runtime(user, &setting(), Mode::Tun).unwrap();
+        let v = yaml_value(&runtime);
+        let rules = v["rules"].as_sequence().unwrap();
+        assert_eq!(rules[0].as_str(), Some("DST-PORT,123,DIRECT"));
+        assert_eq!(rules.len(), 2);
+
+        // Idempotent when already present, and untouched in Direct mode.
+        let (runtime2, _) = build_runtime(&runtime, &setting(), Mode::Redirect).unwrap();
+        let v2 = yaml_value(&runtime2);
+        assert_eq!(v2["rules"].as_sequence().unwrap().len(), 2);
+
+        let (direct, _) = build_runtime(user, &setting(), Mode::Direct).unwrap();
+        let vd = yaml_value(&direct);
+        assert_eq!(vd["rules"][0].as_str(), Some("MATCH,PROXY"));
     }
 }
