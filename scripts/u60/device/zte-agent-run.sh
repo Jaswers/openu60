@@ -1,4 +1,5 @@
 #!/bin/sh
+umask 077
 # Supervisor for zte-agent, started once at boot by start_zte_agent.sh (via rc.local).
 #
 # - Restarts the agent 3 s after any exit (crash, panic, OOM kill); after 5 exits within a

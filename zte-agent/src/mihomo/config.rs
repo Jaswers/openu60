@@ -284,7 +284,7 @@ pub fn read_user_config() -> Option<String> {
 
 pub fn write_user_config(yaml: &str) -> Result<(), String> {
     if let Ok(old) = fs::read(CONFIG_PATH) {
-        let _ = fs::write(CONFIG_PREV_PATH, old);
+        let _ = write_atomic(CONFIG_PREV_PATH, &old, 0o600);
     }
     write_atomic(CONFIG_PATH, yaml.as_bytes(), 0o600)
 }
@@ -337,6 +337,14 @@ pub fn build_runtime(
         .ok_or_else(|| "config root must be a YAML mapping".to_string())?;
 
     set_if_missing(root, "mixed-port", YamlValue::from(settings.mixed_port));
+    // Bind controller locally and keep the secret inside 0600 runtime.yaml rather than
+    // passing `-secret` on the command line (visible via /proc/<pid>/cmdline).
+    set_string(
+        root,
+        "external-controller",
+        &format!("127.0.0.1:{}", settings.controller_port),
+    );
+    set_string(root, "secret", &settings.controller_secret);
 
     match mode {
         Mode::Direct => {}

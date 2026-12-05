@@ -752,7 +752,7 @@ impl MihomoManager {
 
     fn spawn_process(
         &self,
-        settings: &MihomoSettings,
+        _settings: &MihomoSettings,
         caps: &Capabilities,
     ) -> Result<ProcessHandle, String> {
         binary::rotate_log();
@@ -765,19 +765,10 @@ impl MihomoManager {
         let _ = fs::set_permissions(config::LOG_PATH, fs::Permissions::from_mode(0o640));
         let err_log = log.try_clone().map_err(|e| format!("clone log: {e}"))?;
         let mut cmd = Command::new(config::BIN_PATH);
-        cmd.args([
-            "-d",
-            config::BASE_DIR,
-            "-f",
-            config::RUNTIME_PATH,
-            "-ext-ctl",
-            &format!("127.0.0.1:{}", settings.controller_port),
-            "-secret",
-            &settings.controller_secret,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log))
-        .stderr(Stdio::from(err_log));
+        cmd.args(["-d", config::BASE_DIR, "-f", config::RUNTIME_PATH])
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::from(err_log));
         if !caps.nftables.available {
             cmd.env("DISABLE_NFTABLES", "true");
         }

@@ -734,14 +734,42 @@ pub fn tun_forward_plan(
                 ));
             }
         }
-        plan.push(FirewallCommand::new(
-            tool,
-            &["-w", "5", "-t", "filter", "-A", TUN_CHAIN, "-o", TUN_NAME, "-j", "ACCEPT"],
-        ));
-        plan.push(FirewallCommand::new(
-            tool,
-            &["-w", "5", "-t", "filter", "-A", TUN_CHAIN, "-i", TUN_NAME, "-j", "ACCEPT"],
-        ));
+        for lan in lans {
+            plan.push(FirewallCommand::owned(
+                tool,
+                vec![
+                    "-w".into(),
+                    "5".into(),
+                    "-t".into(),
+                    "filter".into(),
+                    "-A".into(),
+                    TUN_CHAIN.into(),
+                    "-i".into(),
+                    lan.clone(),
+                    "-o".into(),
+                    TUN_NAME.into(),
+                    "-j".into(),
+                    "ACCEPT".into(),
+                ],
+            ));
+            plan.push(FirewallCommand::owned(
+                tool,
+                vec![
+                    "-w".into(),
+                    "5".into(),
+                    "-t".into(),
+                    "filter".into(),
+                    "-A".into(),
+                    TUN_CHAIN.into(),
+                    "-i".into(),
+                    TUN_NAME.into(),
+                    "-o".into(),
+                    lan.clone(),
+                    "-j".into(),
+                    "ACCEPT".into(),
+                ],
+            ));
+        }
         plan.push(FirewallCommand::new(
             tool,
             &["-w", "5", "-t", "filter", "-I", "FORWARD", "1", "-j", TUN_CHAIN],
@@ -925,10 +953,14 @@ mod tests {
         let plan = tun_forward_plan(&lans, true, true);
         for tool in ["iptables", "ip6tables"] {
             assert!(plan.iter().any(|c| {
-                c.program == tool && c.args.join(" ") == "-w 5 -t filter -A MIHOMO_TUN -o mihomo0 -j ACCEPT"
+                c.program == tool
+                    && c.args.join(" ")
+                        == "-w 5 -t filter -A MIHOMO_TUN -i br-lan -o mihomo0 -j ACCEPT"
             }));
             assert!(plan.iter().any(|c| {
-                c.program == tool && c.args.join(" ") == "-w 5 -t filter -A MIHOMO_TUN -i mihomo0 -j ACCEPT"
+                c.program == tool
+                    && c.args.join(" ")
+                        == "-w 5 -t filter -A MIHOMO_TUN -i mihomo0 -o br-lan -j ACCEPT"
             }));
             assert!(plan.iter().any(|c| {
                 c.program == tool && c.args.join(" ") == "-w 5 -t filter -I FORWARD 1 -j MIHOMO_TUN"
