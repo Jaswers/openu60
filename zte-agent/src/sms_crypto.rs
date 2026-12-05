@@ -7,6 +7,7 @@
 //! the same encoding on `zte_libwms_send_sms`. The key is global, so a browser login
 //! replaces it; decrypt failures therefore trigger a re-key.
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
@@ -23,6 +24,54 @@ use x509_cert::Certificate;
 use crate::ubus;
 
 static KEY: OnceLock<Mutex<Option<[u8; 32]>>> = OnceLock::new();
+/// Cached firmware `integrate_version` (e.g. `STD_PL_...` or `CN_ZTE_...B31`).
+static FIRMWARE: OnceLock<Option<String>> = OnceLock::new();
+/// Observed SMS wire encoding: 0 = unknown, 1 = plaintext, 2 = AES-256-GCM ciphertext.
+static OBSERVED_MODE: AtomicU8 = AtomicU8::new(0);
+
+fn firmware_version() -> Option<&'static str> {
+    FIRMWARE
+        .get_or_init(|| ubus::uci_get("zwrt_common_info.common_config.integrate_version").ok())
+        .as_deref()
+}
+
+fn should_encrypt_for(env_override: Option<&str>, observed: u8, firmware: Option<&str>) -> bool {
+    if let Some(v) = env_override.map(str::trim) {
+        if v.eq_ignore_ascii_case("on") || v == "1" || v.eq_ignore_ascii_case("true") {
+            return true;
+        }
+        if v.eq_ignore_ascii_case("off") || v == "0" || v.eq_ignore_ascii_case("false") {
+            return false;
+        }
+    }
+    match observed {
+        2 => return true,
+        1 => return false,
+        _ => {}
+    }
+    if let Some(fw) = firmware {
+        let up = fw.trim().to_ascii_uppercase();
+        if up.starts_with("CN_") {
+            return false;
+        }
+        if up.starts_with("STD_") {
+            return true;
+        }
+    }
+    true
+}
+
+/// Whether outgoing `zte_libwms_send_sms` fields should be AES-256-GCM encrypted.
+/// Controlled by `ZTE_SMS_ENCRYPTION=auto|on|off` (default `auto`): uses observed wire
+/// encoding first, then firmware prefix (`CN_*` -> plaintext, `STD_*` -> encrypted).
+pub fn send_encrypted() -> bool {
+    let env_val = std::env::var("ZTE_SMS_ENCRYPTION").ok();
+    should_encrypt_for(
+        env_val.as_deref(),
+        OBSERVED_MODE.load(Ordering::Relaxed),
+        firmware_version(),
+    )
+}
 
 fn slot() -> &'static Mutex<Option<[u8; 32]>> {
     KEY.get_or_init(|| Mutex::new(None))
@@ -141,6 +190,7 @@ pub fn decrypt_field(value: &str) -> Result<Option<String>, String> {
     let plain = cipher
         .decrypt(Nonce::from_slice(iv), Payload { msg: &msg, aad: b"" })
         .map_err(|_| "gcm tag mismatch".to_string())?;
+    OBSERVED_MODE.store(2, Ordering::Relaxed);
     Ok(Some(String::from_utf8_lossy(&plain).into_owned()))
 }
 
@@ -205,4 +255,21 @@ pub fn encrypt_send_request(body: &mut Value) -> Result<(), String> {
         body[field] = Value::String(encrypt_field(&raw)?);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_encrypt_for;
+
+    #[test]
+    fn auto_detects_cn_vs_std_and_respects_overrides() {
+        assert!(!should_encrypt_for(None, 0, Some("CN_ZTE_MU5250V1.0.0B31")));
+        assert!(!should_encrypt_for(None, 0, Some("CN_ZTE_MU5250V1.0.0B27")));
+        assert!(should_encrypt_for(None, 0, Some("STD_PL_MU5250V1.0.0B02")));
+        // Observed real AES-GCM ciphertext overrides CN_ heuristic.
+        assert!(should_encrypt_for(None, 2, Some("CN_ZTE_MU5250V1.0.0B31")));
+        // Explicit env overrides always win.
+        assert!(should_encrypt_for(Some("on"), 1, Some("CN_ZTE_MU5250V1.0.0B31")));
+        assert!(!should_encrypt_for(Some("off"), 2, Some("STD_PL_MU5250V1.0.0B02")));
+    }
 }

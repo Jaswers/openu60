@@ -60,16 +60,16 @@ function DataConnection() {
   const wwan = data?.wwan
   const operateMode = str(data?.status?.operate_mode)
   const airplane = operateMode !== '' && operateMode !== 'ONLINE'
-  const dataEnabled = num(wwan?.enable) === 1
   const connectStatus = str(wwan?.connect_status)
-  const connected = connectStatus.includes('connected')
+  const connected = connectStatus.includes('connected') && !connectStatus.startsWith('dis')
+  const dataEnabled = num(wwan?.enable) === 1 || connected
 
   const setMobileData = async (v: boolean) => {
     setBusy('data')
     try {
       await api.put('/api/modem/data', {
         cid: 1,
-        connect_mode: num(wwan?.connect_mode) ?? 1,
+        connect_mode: v ? 1 : 0,
         roam_enable: num(wwan?.roam_enable) ?? 0,
         enable: v ? 1 : 0,
         ...(v ? {} : { connect_status: 'disconnected' }),

@@ -14,7 +14,7 @@
 //! whenever another session uses it too.
 
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -29,10 +29,51 @@ const OTHER_CIDS: [u8; 3] = [2, 3, 4];
 /// The interface currently blocked, if any; the outer None until the first check, which
 /// always writes the chain (rules left by an earlier run may no longer apply).
 static BLOCKED: Mutex<Option<Option<String>>> = Mutex::new(None);
+static UCI_TRACKS_ENABLE: OnceLock<bool> = OnceLock::new();
+
+fn guard_disabled_by_env() -> bool {
+    matches!(
+        std::env::var("ZTE_DATA_GUARD").ok().as_deref(),
+        Some("0" | "off" | "false" | "OFF" | "FALSE")
+    )
+}
+
+/// STD firmware persists `enable` in UCI (`zwrt_data_commit`/`zwrt_data_tmp`); CN firmware
+/// (e.g. CN_ZTE_MU5250V1.0.0B31) only persists `connect_mode` and leaves `enable` as 0 in
+/// every `get_wwaniface` response even while mobile data is enabled and connected.
+fn uci_tracks_enable() -> bool {
+    *UCI_TRACKS_ENABLE.get_or_init(|| {
+        ["zwrt_data_commit.wwaniface1.enable", "zwrt_data_tmp.wwaniface1.enable"]
+            .iter()
+            .any(|key| {
+                Command::new("uci")
+                    .args(["-q", "get", key])
+                    .output()
+                    .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+                    .unwrap_or(false)
+            })
+    })
+}
+
+pub(crate) fn is_data_enabled(v: &Value, tracks_enable: bool) -> bool {
+    match int(&v["enable"]) {
+        Some(1) => true,
+        Some(0) => {
+            if tracks_enable {
+                false
+            } else {
+                // On CN B31 `enable` is write-only (always 0 in get_wwaniface); `connect_mode == 1`
+                // means auto-connect is enabled, and only `connect_mode == 0` means data is off.
+                int(&v["connect_mode"]) != Some(0)
+            }
+        }
+        _ => true,
+    }
+}
 
 fn iface(cid: u8) -> Option<(bool, String)> {
     let v = ubus::call("zwrt_data", "get_wwaniface", Some(&format!(r#"{{"cid":{cid}}}"#))).ok()?;
-    let enabled = int(&v["enable"]) != Some(0);
+    let enabled = is_data_enabled(&v, cid == 1 && uci_tracks_enable());
     Some((enabled, dev(&v)?))
 }
 
@@ -90,6 +131,14 @@ fn apply(dev: Option<&str>) {
 
 /// One check; also run shortly after the app changes the data switch.
 pub fn check() {
+    if guard_disabled_by_env() {
+        let mut blocked = BLOCKED.lock().unwrap_or_else(|e| e.into_inner());
+        if *blocked != Some(None) {
+            apply(None);
+            *blocked = Some(None);
+        }
+        return;
+    }
     let cid1 = iface(1);
     if cid1.is_none() && ubus::call("zwrt_data", "get_wwaniface", Some(r#"{"cid":1}"#)).is_err() {
         return; // data daemon not answering: change nothing
@@ -147,5 +196,18 @@ mod tests {
         assert_eq!(dev(&v6).as_deref(), Some("rmnet_data2"));
         assert_eq!(dev(&json!({"connect_status": "disconnected", "ipv4_dev_name": "rmnet_data0"})), None);
         assert_eq!(dev(&json!({"connect_status": "connecting", "ipv4_dev_name": "rmnet_data0"})), None);
+    }
+
+    #[test]
+    fn cn_b31_always_zero_enable_does_not_block_when_connect_mode_is_auto() {
+        let b31_on = json!({"cid": 1, "enable": 0, "connect_mode": 1, "connect_status": "ipv4_ipv6_connected"});
+        let b31_off = json!({"cid": 1, "enable": 0, "connect_mode": 0, "connect_status": "ipv4_ipv6_connected"});
+        let std_off = json!({"cid": 1, "enable": 0, "connect_mode": 1, "connect_status": "ipv4_ipv6_connected"});
+        let std_on = json!({"cid": 1, "enable": 1, "connect_mode": 1, "connect_status": "ipv4_ipv6_connected"});
+
+        assert!(is_data_enabled(&b31_on, false));
+        assert!(!is_data_enabled(&b31_off, false));
+        assert!(!is_data_enabled(&std_off, true));
+        assert!(is_data_enabled(&std_on, true));
     }
 }
