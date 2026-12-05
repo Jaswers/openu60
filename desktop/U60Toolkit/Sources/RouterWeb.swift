@@ -31,7 +31,14 @@ enum RouterWeb {
         digest.map { String(format: "%02X", $0) }.joined()
     }
 
+    private static func isValidGateway(_ gateway: String) -> Bool {
+        guard !gateway.isEmpty, gateway.count <= 253 else { return false }
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-:[]")
+        return gateway.unicodeScalars.allSatisfy { allowed.contains($0) }
+    }
+
     private static func call(_ gateway: String, session: String, object: String, method: String, params: [String: Any]) async throws -> [String: Any] {
+        guard isValidGateway(gateway) else { throw Failure(message: "地址无效：\(gateway)") }
         let ms = Int(Date().timeIntervalSince1970 * 1000)
         guard let url = URL(string: "http://\(gateway)/ubus/?t=\(ms)") else { throw Failure(message: "地址无效：\(gateway)") }
         var request = URLRequest(url: url, timeoutInterval: 10)

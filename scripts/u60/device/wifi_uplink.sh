@@ -41,7 +41,42 @@ kill_matching() {
     done
 }
 
-json_escape() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
+json_escape() { printf '%s' "$1" | tr -d '\r\n' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
+
+# Reject CR/LF in single-line config values (prevents wpa_supplicant.conf / mode file injection).
+NL='
+'
+CR=$(printf '\r')
+has_newline() {
+    case "$1" in
+        *"$NL"*|*"$CR"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+valid_bssid() {
+    [ -z "$1" ] && return 0
+    printf '%s' "$1" | grep -Eq '^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$'
+}
+
+# Hex-encode SSID when hexdump is available so quotes/UTF-8 never break wpa_supplicant.conf.
+format_ssid_line() {
+    if command -v hexdump >/dev/null 2>&1; then
+        printf '    ssid=%s\n' "$(printf '%s' "$1" | hexdump -ve '1/1 "%02x"')"
+    else
+        printf '    ssid="%s"\n' "$1"
+    fi
+}
+
+uplink_allow_lan() {
+    if [ "${WIFI_UPLINK_ALLOW_LAN:-}" = "1" ]; then
+        return 0
+    elif [ "${WIFI_UPLINK_ALLOW_LAN:-}" = "0" ]; then
+        return 1
+    fi
+    [ -f /data/openu60/uplink_allow_lan ] && return 0
+    [ "$(sed -n 's/^allow_lan=//p' "$MODE_FILE" 2>/dev/null | head -1)" = "1" ]
+}
 
 ensure_iface() {
     resolve_phy
@@ -114,11 +149,14 @@ do_scan() {
 
 write_conf() {
     SSID="$1"; BSSID="$2"
+    if has_newline "$SSID" || has_newline "${WIFI_PSK:-}" || ! valid_bssid "$BSSID"; then
+        return 1
+    fi
     umask 077
     {
         echo "ctrl_interface=$CTRL"
         echo "network={"
-        echo "    ssid=\"$SSID\""
+        format_ssid_line "$SSID"
         echo "    scan_ssid=1"
         [ -n "$BSSID" ] && echo "    bssid=$BSSID"
         if [ -n "$WIFI_PSK" ]; then
@@ -156,20 +194,29 @@ setup_firewall() {
     iptables -C FORWARD -i "$IFACE" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || iptables -I FORWARD -i "$IFACE" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
     iptables -C INPUT -i "$IFACE" -p udp --dport 68 -j ACCEPT 2>/dev/null || iptables -I INPUT -i "$IFACE" -p udp --dport 68 -j ACCEPT
     iptables -C INPUT -i "$IFACE" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || iptables -I INPUT -i "$IFACE" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
-    # Lets the phone reach the agent from the home LAN side too.
-    iptables -C INPUT -i "$IFACE" -p tcp --dport 9090 -j ACCEPT 2>/dev/null || iptables -I INPUT -i "$IFACE" -p tcp --dport 9090 -j ACCEPT
-    # Call audio (zte-agent voice bridge, UDP).
-    iptables -C INPUT -i "$IFACE" -p udp --dport 9091 -j ACCEPT 2>/dev/null || iptables -I INPUT -i "$IFACE" -p udp --dport 9091 -j ACCEPT
+    # Upstream Wi-Fi may be untrusted (hotel/cafe/office); expose plaintext :9090 and :9091
+    # on wlan4 only when explicitly opted in (allow_lan=1 or /data/openu60/uplink_allow_lan).
+    if uplink_allow_lan; then
+        iptables -C INPUT -i "$IFACE" -p tcp --dport 9090 -j ACCEPT 2>/dev/null || iptables -I INPUT -i "$IFACE" -p tcp --dport 9090 -j ACCEPT
+        iptables -C INPUT -i "$IFACE" -p udp --dport 9091 -j ACCEPT 2>/dev/null || iptables -I INPUT -i "$IFACE" -p udp --dport 9091 -j ACCEPT
+    else
+        iptables -D INPUT -i "$IFACE" -p tcp --dport 9090 -j ACCEPT 2>/dev/null
+        iptables -D INPUT -i "$IFACE" -p udp --dport 9091 -j ACCEPT 2>/dev/null
+    fi
 }
 
 do_connect() {
     SSID="$1"; BSSID="$2"
     [ -n "$SSID" ] || { echo '{"ok":false,"error":"missing ssid"}'; return 1; }
+    if has_newline "$SSID" || has_newline "${WIFI_PSK:-}" || ! valid_bssid "$BSSID"; then
+        echo '{"ok":false,"error":"invalid wifi credentials or bssid"}'
+        return 1
+    fi
     log "connect ssid=$SSID bssid=${BSSID:-any}"
     stop_supplicant
     teardown_net
     ensure_iface || { echo '{"ok":false,"error":"cannot create station interface"}'; return 1; }
-    write_conf "$SSID" "$BSSID"
+    write_conf "$SSID" "$BSSID" || { echo '{"ok":false,"error":"invalid wifi config"}'; return 1; }
     mkdir -p "$CTRL"
     wpa_supplicant -B -i "$IFACE" -D nl80211 -c "$CONF" -P "$PIDFILE" -f "$LOG" || {
         echo '{"ok":false,"error":"wpa_supplicant failed to start"}'; return 1; }
@@ -183,7 +230,8 @@ do_connect() {
         reason=$(grep -oE "(WRONG_KEY|CTRL-EVENT-ASSOC-REJECT.*|CTRL-EVENT-AUTH-REJECT.*|No suitable network found)" "$LOG" | tail -1)
         log "association failed: state=$st $reason"
         stop_supplicant
-        printf '{"ok":false,"error":"association failed (%s)%s"}\n' "${st:-unknown}" "${reason:+: $reason}"
+        esc_reason=$(json_escape "$reason")
+        printf '{"ok":false,"error":"association failed (%s)%s"}\n' "$(json_escape "${st:-unknown}")" "${esc_reason:+: $esc_reason}"
         return 1
     fi
     log "associated, requesting DHCP"
@@ -256,8 +304,9 @@ bss_state() {   # prints on/off for <2g|5g>
 }
 
 scan_band() {   # 2g|5g for a network seen in one scan, empty when it was not seen
-    sc=$(do_scan | tr '{' '\n' | grep -F "\"ssid\":\"$(printf '%s' "$1" | sed 's/[\\"]/\\&/g')\"")
-    f=$(printf '%s\n' "$sc" | grep -F "$2" | sed -n 's/.*"freq":\([0-9]*\).*/\1/p' | head -1)
+    sc=$(do_scan | tr '{' '\n' | grep -F -- "\"ssid\":\"$(printf '%s' "$1" | sed 's/[\\"]/\\&/g')\"")
+    f=""
+    [ -n "$2" ] && f=$(printf '%s\n' "$sc" | grep -F -- "$2" | sed -n 's/.*"freq":\([0-9]*\).*/\1/p' | head -1)
     [ -z "$f" ] && f=$(printf '%s\n' "$sc" | sed -n 's/.*"freq":\([0-9]*\).*/\1/p' | head -1)
     [ -n "$f" ] || return 0
     [ "$f" -ge 4900 ] && echo 5g || echo 2g
@@ -304,7 +353,9 @@ uplink_band() {   # prints 2g or 5g for the current association
 
 save_mode() {     # save_mode <mode> <ssid> <bssid> [band]
     umask 077
-    printf 'mode=%s\nssid=%s\nbssid=%s\npsk=%s\n' "$1" "$2" "$3" "$WIFI_PSK" > "$MODE_FILE"
+    allow=0
+    uplink_allow_lan && allow=1
+    printf 'mode=%s\nssid=%s\nbssid=%s\npsk=%s\nallow_lan=%s\n' "$1" "$2" "$3" "$WIFI_PSK" "$allow" > "$MODE_FILE"
     [ -n "$4" ] && echo "band=$4" >> "$MODE_FILE"
 }
 

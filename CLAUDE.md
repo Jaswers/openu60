@@ -7,11 +7,12 @@
 - **Filesystem**: Read-only rootfs, writable overlay at `/zteoverlay/`, writable `/data`
 
 ## Architecture
-- `zte-agent/` — Rust HTTP agent on device (Axum, port 9090, LAN-only)
-- `screen/` — router touchscreen UI (openu60-screen)
-- `desktop/U60Toolkit/` — macOS installer
-- `tunnel/`, `relay/`, `pushgw/` — remote access and push gateway (self-hosted)
-- `web/` — Next.js web dashboard
+- `zte-agent/` — Rust HTTP agent on device (`tiny_http` multi-threaded, port 9090; loopback tunnel bootstrap `127.0.0.1:9092`; UDP voice bridge `:9091`)
+- `web-admin/` — React + Vite single-file web admin dashboard (embedded into `zte-agent` at build time and served on `:9090`)
+- `screen/` — router touchscreen UI (`openu60-screen`, DRM/KMS + `tiny-skia`, 320×480)
+- `desktop/` — installers: `openu60-installer/` (cross-platform Rust CLI for Windows/macOS/Linux), `U60Toolkit/` (macOS SwiftUI), `ufi-plugin/` (UFI-TOOLS web plugin)
+- `tunnel/`, `relay/`, `pushgw/` — end-to-end encrypted QUIC tunnel library, blind UDP relay, and APNs push gateway (self-hosted)
+- `web/` — upstream Next.js project website (not embedded on device)
 
 ---
 

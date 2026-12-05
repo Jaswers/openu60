@@ -1,8 +1,9 @@
 #!/bin/bash
-# U60 Pro: fix the boot sync list for the disabled FOTA daemons, persist ADB at boot,
-# deploy open-u60-pro's zte-agent with its supervisor and start it.
+# U60 Pro: fix the boot sync list for the disabled FOTA daemons, deploy open-u60-pro's
+# zte-agent with its supervisor and start it.
 # Usage: ./04_deploy_agent.sh <path-to-zte-agent-binary>
 set -u
+umask 077
 HERE="$(cd "$(dirname "$(realpath "$0")")" && pwd)"   # scripts/u60 in the repo
 REPO="$(cd "$HERE/../.." && pwd)"
 # Private local state (agent password, logs, results, config.env) lives outside the repo.
@@ -14,7 +15,6 @@ adb devices | grep -qw device || { echo "no adb device" >&2; exit 1; }
 
 # Agent password: generated once, kept in a 600 file in $U60_HOME (outside the repo), never printed.
 if [ ! -s "$CRED" ]; then
-  umask 077
   printf 'ZTE_AGENT_PASSWORD=%s\n' "$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 24)" > "$CRED"
 fi
 AGENT_PASSWORD=$(sed -n 's/^ZTE_AGENT_PASSWORD=//p' "$CRED")
@@ -69,9 +69,9 @@ adb push "$HERE/device/wifi_uplink.sh" /data/local/tmp/wifi_uplink.sh >/dev/null
 adb push "$HERE/device/wifi_uplink_dhcp.sh" /data/local/tmp/wifi_uplink_dhcp.sh >/dev/null
 adb shell 'chmod 700 /data/local/tmp/wifi_uplink.sh /data/local/tmp/wifi_uplink_dhcp.sh'
 
-echo "== 4. rc.local: ADB debug at boot + agent at boot (idempotent)"
+echo "== 4. rc.local: agent + Wi-Fi uplink at boot (idempotent; removes stale boot-ADB hook)"
 adb shell '
-grep -q "zwrt_bsp.usb set" /etc/rc.local || sed -i "/^exit 0/i (sleep 15; ubus call zwrt_bsp.usb set '"'"'{\"mode\":\"debug\"}'"'"') &" /etc/rc.local
+sed -i "/zwrt_bsp\.usb set/d" /etc/rc.local
 grep -q "start_zte_agent.sh" /etc/rc.local || sed -i "/^exit 0/i sh /data/local/tmp/start_zte_agent.sh" /etc/rc.local
 grep -q "wifi_uplink.sh restore" /etc/rc.local || sed -i "/^exit 0/i (sleep 45; sh /data/local/tmp/wifi_uplink.sh restore) >/dev/null 2>&1 &" /etc/rc.local
 # The firmware weekly reboot runs on UTC (the router time zone), so it lands in the
@@ -85,8 +85,9 @@ adb shell 'rm -f /tmp/zte-agent.stop; sh /data/local/tmp/start_zte_agent.sh'
 adb forward tcp:19090 tcp:9090 >/dev/null
 TOKEN=""
 for i in $(seq 1 40); do
-  RESP=$(curl -sf -m 3 http://127.0.0.1:19090/api/auth/login -H 'Content-Type: application/json' \
-         --data-binary "$(printf '%s' "$AGENT_PASSWORD" | python3 -c 'import json,sys; print(json.dumps({"password": sys.stdin.read()}))')") || true
+  RESP=$(printf '%s' "$AGENT_PASSWORD" \
+         | python3 -c 'import json,sys; print(json.dumps({"password": sys.stdin.read()}))' \
+         | curl --noproxy '*' -sf -m 3 http://127.0.0.1:19090/api/auth/login -H 'Content-Type: application/json' --data-binary @-) || true
   TOKEN=$(printf '%s' "$RESP" | python3 -c 'import json,sys
 try: print(json.load(sys.stdin)["data"]["token"])
 except Exception: pass' 2>/dev/null)
@@ -94,6 +95,7 @@ except Exception: pass' 2>/dev/null)
 done
 if [ -z "$TOKEN" ]; then echo "AGENT LOGIN FAILED"; adb shell 'tail -30 /tmp/zte-agent.log'; adb forward --remove tcp:19090; exit 1; fi
 echo "agent login OK"
-echo "--- /api/device:"; curl -sf -m 5 http://127.0.0.1:19090/api/device -H "Authorization: Bearer $TOKEN" | head -c 1500; echo
+echo "--- /api/device:"
+printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | curl --noproxy '*' -sf -m 5 -K - http://127.0.0.1:19090/api/device | head -c 1500; echo
 adb forward --remove tcp:19090 >/dev/null
 echo "--- agent log tail:"; adb shell 'tail -5 /tmp/zte-agent.log'

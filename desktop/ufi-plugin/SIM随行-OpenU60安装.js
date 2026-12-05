@@ -6,9 +6,19 @@
 (() => {
     const BASE = "https://github.com/Yakultt-t/openu60/releases/download/router-update"
     const SCRIPT = "/tmp/openu60-netinstall.sh"
+    const SIG = "/tmp/openu60-netinstall.sh.sig"
+    const SIGBIN = "/tmp/openu60-netinstall.sh.sig.bin"
+    const KEY = "/tmp/openu60-release.pub.pem"
     const LOG = "/tmp/openu60-netinstall.log"
-    const PATHS = "export PATH=/usr/sbin:/usr/bin:/sbin:/bin:$PATH;"
-    const FETCH = `curl -fsSL -m 60 -o ${SCRIPT} ${BASE}/openu60-netinstall.sh`
+    const PUBKEY = "-----BEGIN PUBLIC KEY-----\\nMCowBQYDK2VwAyEAJeAflwHeTHAxEi+kmBVVpcj8GEtHe6/reoNvMcx2AE8=\\n-----END PUBLIC KEY-----\\n"
+    const PATHS = "umask 077; export PATH=/usr/sbin:/usr/bin:/sbin:/bin:$PATH;"
+    const FETCH_AND_VERIFY = [
+        `curl -fsSL --proto =https --proto-redir =https -m 60 -o ${SCRIPT} ${BASE}/openu60-netinstall.sh`,
+        `curl -fsSL --proto =https --proto-redir =https -m 60 -o ${SIG} ${BASE}/openu60-netinstall.sh.sig`,
+        `printf '${PUBKEY}' > ${KEY}`,
+        `base64 -d ${SIG} > ${SIGBIN}`,
+        `openssl pkeyutl -verify -pubin -inkey ${KEY} -rawin -in ${SCRIPT} -sigfile ${SIGBIN} >/dev/null 2>&1`,
+    ].join(" && ")
     const sh = (cmd, timeout = 30000) => runShellWithRoot(`${PATHS} ${cmd}`, timeout)
     const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]))
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
@@ -16,7 +26,8 @@
 
     const isRoot = async () => {
         const r = await sh("id -u")
-        return r.success && String(r.content.content ?? r.content).trim().endsWith("0")
+        const lastLine = text(r).trim().split("\n").pop()?.trim()
+        return r.success && lastLine === "0"
     }
     const text = (r) => String(r?.content?.content ?? r?.content ?? "")
 
@@ -53,13 +64,24 @@
         if (tip) tip.style.display = s.installed === "yes" && s.ota !== "yes" && latest[1] && Number(latest[1]) > Number(s.build || 0) ? "" : "none"
     }
 
+    const LOCAL_STATUS_CMD = [
+        'echo "model=$(uci -q get zwrt_common_info.common_config.hardware_version)"',
+        'echo "firmware=$(uci -q get zwrt_common_info.common_config.integrate_version)"',
+        '[ -x /data/zte-agent ] && echo "installed=yes" || echo "installed=no"',
+        'found=no; for d in /proc/[0-9]*; do [ "$(tr "\\0" "\\n" < "$d/cmdline" 2>/dev/null | head -1)" = /data/zte-agent ] && found=yes && break; done; echo "running=$found"',
+        '[ -x /data/openu60/screen/openu60-screen ] && echo "screen=yes" || echo "screen=no"',
+        'channel=""; build=0; tok=$(cat /tmp/openu60-local.token 2>/dev/null); if [ -n "$tok" ]; then st=$(printf \'header = "Authorization: Bearer %s"\\n\' "$tok" | curl -s -m 5 -K - http://127.0.0.1:9090/api/update/status 2>/dev/null); if [ -n "$st" ]; then channel=$(echo "$st" | jsonfilter -e "@.data.channel" 2>/dev/null); build=$(echo "$st" | jsonfilter -e "@.data.build" 2>/dev/null); echo "channel=$channel"; echo "version=$(echo "$st" | jsonfilter -e "@.data.version" 2>/dev/null)"; echo "build=$build"; fi; fi',
+        `latest=$(curl -fsL --proto =https --proto-redir =https -m 15 ${BASE}/manifest.json 2>/dev/null | jsonfilter -e "@.version" -e "@.build" 2>/dev/null | tr "\\n" " "); echo "latest=$latest"; lb=$(echo "$latest" | awk "{print \\$2}"); case "\${channel:-}" in public|relay) [ -n "$lb" ] && [ "$lb" -gt "\${build:-0}" ] 2>/dev/null && echo "ota=yes" ;; esac`,
+    ].join("; ")
+
     const refresh = async () => {
         render(null)
         if (!(await isRoot())) {
             document.querySelector("#openu60_status").innerHTML = "需要 root：请先在 UFI-TOOLS 里打开「高级功能」，等 1–2 分钟后再刷新。"
             return
         }
-        const r = await sh(`${FETCH} && sh ${SCRIPT} status`, 40000)
+        // Passive refresh never downloads or executes remote shell scripts.
+        const r = await sh(LOCAL_STATUS_CMD, 30000)
         if (!r.success) {
             document.querySelector("#openu60_status").innerHTML = `读取失败：${esc(text(r))}`
             return
@@ -88,10 +110,11 @@
         if (busy) return
         if (!(await isRoot())) return createToast("没有 root：请先打开「高级功能」", "red")
         busy = true
-        const start = await sh(`${FETCH} && rm -f ${LOG} && (nohup sh ${SCRIPT} ${args} > ${LOG} 2>&1 &) && echo started`, 70000)
+        const start = await sh(`${FETCH_AND_VERIFY} && rm -f ${LOG} && (umask 077; nohup sh ${SCRIPT} ${args} > ${LOG} 2>&1 &) && echo started`, 70000)
         if (!start.success || !text(start).includes("started")) {
+            await sh(`rm -f ${SCRIPT} ${SIG} ${SIGBIN} ${KEY}`)
             busy = false
-            return createToast(`启动失败：${text(start)}`, "red")
+            return createToast(`启动失败（脚本下载或签名校验未通过）：${esc(text(start))}`, "red")
         }
         const { el, close } = createFixedToast("openu60_job_toast", `<pre style="white-space:pre-wrap;min-width:300px;text-align:left">${esc(title)}…</pre>`)
         const t0 = Date.now()
@@ -116,8 +139,8 @@
                 break
             }
         }
-        // The log may hold the password: remove it from the router once read.
-        await sh(`rm -f ${LOG} ${SCRIPT}`)
+        // The log may hold the password: remove it and temp verification files once read.
+        await sh(`rm -f ${LOG} ${SCRIPT} ${SIG} ${SIGBIN} ${KEY}`)
         setTimeout(close, done ? 6000 : 0)
         busy = false
         if (password) showPassword(password)
@@ -125,7 +148,8 @@
     }
 
     const install = async () => {
-        const channel = document.querySelector("input[name=openu60_channel]:checked")?.value || "relay"
+        const rawChannel = document.querySelector("input[name=openu60_channel]:checked")?.value
+        const channel = rawChannel === "public" ? "public" : "relay"
         const noscreen = document.querySelector("#openu60_noscreen")?.checked ? " noscreen" : ""
         if (!confirm("安装或更新 OpenU60？\n\n会关闭中兴固件自动升级（升级会把 OpenU60 冲掉），路由器上的短信和电话由 OpenU60 接管。已有的 SIM 随行密码会保留。")) return
         runJob(`install ${channel}${noscreen}`, "安装 OpenU60")

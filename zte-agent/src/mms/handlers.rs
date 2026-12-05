@@ -87,6 +87,40 @@ pub fn route(method: &Method, path: &str, state: &AppState, body: &[u8]) -> Opti
     })
 }
 
+/// Sanitizes an untrusted MMS attachment MIME type for safe HTTP delivery:
+/// rejects malformed header values (avoiding `Header::from_bytes` panics) and
+/// downgrades active browser content types (HTML, SVG, JS, XML) to `application/octet-stream`.
+fn safe_content_type(mime: &str) -> &str {
+    let trimmed = mime.trim();
+    let mut parts = trimmed.split('/');
+    let (Some(ty), Some(sub), None) = (parts.next(), parts.next(), parts.next()) else {
+        return "application/octet-stream";
+    };
+    let valid_token = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 64
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'+' | b'_'))
+    };
+    if !valid_token(ty) || !valid_token(sub) {
+        return "application/octet-stream";
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "text/html"
+            | "application/xhtml+xml"
+            | "image/svg+xml"
+            | "text/javascript"
+            | "application/javascript"
+            | "text/xml"
+            | "application/xml"
+    ) {
+        return "application/octet-stream";
+    }
+    trimmed
+}
+
 /// GET /api/mms/{id}/part/{n}: the raw part bytes with their content type.
 pub fn serve_part(request: Request, state: &AppState, path: &str) {
     let mut segs = path.trim_start_matches("/api/mms/").split('/');
@@ -103,10 +137,14 @@ pub fn serve_part(request: Request, state: &AppState, path: &str) {
     match std::fs::read(&file) {
         Ok(data) => {
             let len = data.len();
+            let ct = Header::from_bytes("Content-Type", safe_content_type(&mime).as_bytes())
+                .unwrap_or_else(|_| Header::from_bytes("Content-Type", b"application/octet-stream").unwrap());
             let response = Response::new(
                 StatusCode(200),
                 vec![
-                    Header::from_bytes("Content-Type", mime.as_bytes()).unwrap(),
+                    ct,
+                    Header::from_bytes("X-Content-Type-Options", "nosniff").unwrap(),
+                    Header::from_bytes("Content-Security-Policy", "default-src 'none'").unwrap(),
                     Header::from_bytes("Cache-Control", "private, max-age=86400").unwrap(),
                 ],
                 std::io::Cursor::new(data),
@@ -123,4 +161,23 @@ pub fn serve_part(request: Request, state: &AppState, path: &str) {
 
 pub fn is_part_path(path: &str) -> bool {
     path.starts_with("/api/mms/") && path.contains("/part/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::safe_content_type;
+
+    #[test]
+    fn allows_media_and_downgrades_active_or_malformed_mimes() {
+        assert_eq!(safe_content_type("image/jpeg"), "image/jpeg");
+        assert_eq!(safe_content_type("image/png"), "image/png");
+        assert_eq!(safe_content_type("audio/amr"), "audio/amr");
+        assert_eq!(safe_content_type("text/plain"), "text/plain");
+        assert_eq!(safe_content_type("text/html"), "application/octet-stream");
+        assert_eq!(safe_content_type("TEXT/HTML"), "application/octet-stream");
+        assert_eq!(safe_content_type("image/svg+xml"), "application/octet-stream");
+        assert_eq!(safe_content_type("text/plain\r\nX-Evil: 1"), "application/octet-stream");
+        assert_eq!(safe_content_type("not-a-mime"), "application/octet-stream");
+        assert_eq!(safe_content_type(""), "application/octet-stream");
+    }
 }

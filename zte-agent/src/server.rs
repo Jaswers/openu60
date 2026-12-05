@@ -114,17 +114,48 @@ fn start_bootstrap(state: Arc<AppState>) {
     }
 }
 
-const BOOTSTRAP_MAX_FAILURES: usize = 10;
-const BOOTSTRAP_WINDOW_SECS: u64 = 15 * 60;
+const MAX_AUTH_BODY_BYTES: usize = 4096;
+/// General JSON/API body cap (5 MiB — covers 3 MiB wallpaper PNG or 900 KB MMS parts in base64).
+const MAX_BODY_BYTES: usize = 5 * 1024 * 1024;
 
-static BOOTSTRAP_FAILURES: std::sync::Mutex<Vec<std::time::Instant>> = std::sync::Mutex::new(Vec::new());
+fn read_body_limited(request: &mut Request, limit: usize) -> Result<Vec<u8>, ()> {
+    let mut body = Vec::new();
+    let _ = request.as_reader().take((limit + 1) as u64).read_to_end(&mut body);
+    if body.len() > limit {
+        Err(())
+    } else {
+        Ok(body)
+    }
+}
+
+fn login_throttled(state: &AppState, body: &[u8]) -> (u16, Value) {
+    if state.auth.is_login_throttled() {
+        return (429, json!({"ok": false, "error": "too many attempts, try again later"}));
+    }
+    let (status, reply) = crate::handlers::login(state, body);
+    if status == 401 {
+        state.auth.record_login_failure();
+    }
+    (status, reply)
+}
 
 fn handle_bootstrap(mut request: Request, state: &AppState) {
     let method = request.method().clone();
     let url = request.url().to_string();
     let path = url.split('?').next().unwrap_or(&url).to_string();
-    let mut body = Vec::new();
-    let _ = request.as_reader().read_to_end(&mut body);
+    let body = match read_body_limited(&mut request, MAX_AUTH_BODY_BYTES) {
+        Ok(b) => b,
+        Err(()) => {
+            let reply = json!({"ok": false, "error": "body too large"});
+            let body_str = serde_json::to_string(&reply).unwrap_or_default();
+            let response = Response::from_string(body_str)
+                .with_status_code(413)
+                .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
+                .with_header(Header::from_bytes("Connection", "close").unwrap());
+            let _ = request.respond(response);
+            return;
+        }
+    };
     let token_ok = request
         .headers()
         .iter()
@@ -133,22 +164,7 @@ fn handle_bootstrap(mut request: Request, state: &AppState) {
         .map(|token| state.auth.validate(token) || state.tunnel.as_ref().map(|t| t.validate_token(token)).unwrap_or(false))
         .unwrap_or(false);
     let (status, reply) = match (&method, path.as_str()) {
-        (&Method::Post, "/api/auth/login") => {
-            let throttled = {
-                let mut fails = BOOTSTRAP_FAILURES.lock().unwrap();
-                fails.retain(|t| t.elapsed().as_secs() < BOOTSTRAP_WINDOW_SECS);
-                fails.len() >= BOOTSTRAP_MAX_FAILURES
-            };
-            if throttled {
-                (429, json!({"ok": false, "error": "too many attempts, try again later"}))
-            } else {
-                let (status, reply) = crate::handlers::login(state, &body);
-                if status != 200 {
-                    BOOTSTRAP_FAILURES.lock().unwrap().push(std::time::Instant::now());
-                }
-                (status, reply)
-            }
-        }
+        (&Method::Post, "/api/auth/login") => login_throttled(state, &body),
         (&Method::Get, "/api/tunnel/info") | (&Method::Post, "/api/tunnel/pair") if token_ok => {
             crate::tunnel::route(&method, &path, state, &body).unwrap_or((404, json!({"ok": false, "error": "not found"})))
         }
@@ -249,10 +265,14 @@ fn handle_request(mut request: Request, state: &AppState) {
             })
             .unwrap_or(false);
 
-        if !state.auth.has_password() {
-            // No password set — allow unauthenticated access
-        } else if !authorized {
-            respond(request, 401, json!({"ok": false, "error": "unauthorized"}));
+        let allow_no_auth = !state.auth.has_password()
+            && std::env::var("ZTE_AGENT_ALLOW_NO_AUTH").as_deref() == Ok("1");
+        if !authorized && !allow_no_auth {
+            if !state.auth.has_password() {
+                respond(request, 403, json!({"ok": false, "error": "agent password not configured"}));
+            } else {
+                respond(request, 401, json!({"ok": false, "error": "unauthorized"}));
+            }
             return;
         }
     }
@@ -324,24 +344,26 @@ fn handle_request(mut request: Request, state: &AppState) {
         return;
     }
 
-    // Read body, with tight limits for the paths that accept raw YAML.
-    let mut body = Vec::new();
-    if path.starts_with("/api/live-activity") {
-        let _ = std::io::Read::read_to_end(&mut request.as_reader().take(4097), &mut body);
-        if body.len() > 4096 {
-            respond(request, 413, json!({"ok": false, "error": "body too large"}));
-            return;
-        }
+    // Read body with strict size ceilings per endpoint class.
+    let limit = if path == "/api/auth/login" || path.starts_with("/api/live-activity") {
+        MAX_AUTH_BODY_BYTES
     } else if path == "/api/mihomo/config" || path == "/api/mihomo/config/validate" {
-        let limit = mihomo::config::MAX_CONFIG_BYTES;
-        let _ = std::io::Read::read_to_end(&mut request.as_reader().take((limit + 1) as u64), &mut body);
-        if body.len() > limit {
-            respond(request, 413, json!({"ok": false, "error": "config too large"}));
+        mihomo::config::MAX_CONFIG_BYTES
+    } else {
+        MAX_BODY_BYTES
+    };
+    let body = match read_body_limited(&mut request, limit) {
+        Ok(b) => b,
+        Err(()) => {
+            let msg = if path == "/api/mihomo/config" || path == "/api/mihomo/config/validate" {
+                "config too large"
+            } else {
+                "body too large"
+            };
+            respond(request, 413, json!({"ok": false, "error": msg}));
             return;
         }
-    } else {
-        let _ = std::io::Read::read_to_end(&mut request.as_reader(), &mut body);
-    }
+    };
 
     let (status, body_json) = route(&method, path, state, &body);
     respond(request, status, body_json);
@@ -401,7 +423,7 @@ pub fn route(method: &Method, path: &str, state: &AppState, body: &[u8]) -> (u16
         (&Method::Post, "/api/mihomo/logs/clear") => mihomo::handlers::logs_clear(state),
         (&Method::Post, "/api/mihomo/install/download") => mihomo::handlers::install_download(state, body),
         // Auth
-        (&Method::Post, "/api/auth/login") => handlers::login(state, body),
+        (&Method::Post, "/api/auth/login") => login_throttled(state, body),
         // Device info (sysfs)
         (&Method::Get, "/api/device") => handlers::device(state),
         (&Method::Get, "/api/battery") => handlers::battery(state),

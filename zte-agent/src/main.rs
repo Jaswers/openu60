@@ -100,7 +100,9 @@ fn main() {
 
     // Set password from environment if provided
     if let Ok(pw) = std::env::var("ZTE_AGENT_PASSWORD") {
-        state.auth.set_password(&pw);
+        if !pw.is_empty() {
+            state.auth.set_password(&pw);
+        }
     }
     // On-device clients (the touchscreen UI) read this to reach the API over loopback.
     state.auth.publish_local_token();

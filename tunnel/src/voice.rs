@@ -56,12 +56,51 @@ pub struct VoiceStats {
     pub packets_out: u64,
 }
 
+#[derive(Default)]
+struct ReplayWindow {
+    highest: u64,
+    /// Bit i set = outer packet counter `highest - i` already seen.
+    seen: u64,
+}
+
+impl ReplayWindow {
+    /// Returns true if `counter` is non-zero and has not been seen before (64-packet window).
+    fn accept(&mut self, counter: u64) -> bool {
+        if counter == 0 {
+            return false;
+        }
+        if self.highest == 0 {
+            self.highest = counter;
+            self.seen = 1;
+            return true;
+        }
+        if counter > self.highest {
+            let shift = counter - self.highest;
+            self.seen = if shift >= 64 { 0 } else { self.seen << shift };
+            self.seen |= 1;
+            self.highest = counter;
+            return true;
+        }
+        let behind = self.highest - counter;
+        if behind >= 64 {
+            return false;
+        }
+        let bit = 1u64 << behind;
+        if self.seen & bit != 0 {
+            return false;
+        }
+        self.seen |= bit;
+        true
+    }
+}
+
 pub struct VoiceChannel {
     seal_key: LessSafeKey,
     open_key: LessSafeKey,
     counter: AtomicU64,
     tx: Mutex<TxState>,
     rx: Mutex<RxState>,
+    replay: Mutex<ReplayWindow>,
     stats: Mutex<VoiceStats>,
 }
 
@@ -85,6 +124,7 @@ impl VoiceChannel {
             counter: AtomicU64::new(1),
             tx: Mutex::new(TxState::default()),
             rx: Mutex::new(RxState::default()),
+            replay: Mutex::new(ReplayWindow::default()),
             stats: Mutex::new(VoiceStats::default()),
         })
     }
@@ -156,6 +196,10 @@ impl VoiceChannel {
                 return None;
             }
         };
+        if !self.replay.lock().unwrap().accept(counter) {
+            self.stats.lock().unwrap().bad_packets += 1;
+            return None;
+        }
         self.stats.lock().unwrap().packets_in += 1;
         match plain.first()? {
             &FLAG_AUDIO => Some(Incoming::Audio(self.unpack_audio(&plain[1..]))),
@@ -288,13 +332,35 @@ mod tests {
     #[test]
     fn echo_round_trip() {
         let (tx, rx) = pair();
-        match rx.open(&tx.seal_echo(false, b"t=1")) {
+        let req = tx.seal_echo(false, b"t=1");
+        match rx.open(&req) {
             Some(Incoming::EchoRequest(p)) => assert_eq!(p, b"t=1"),
             _ => panic!(),
         }
-        match tx.open(&rx.seal_echo(true, b"t=1")) {
+        // Replaying the same EchoRequest must be rejected.
+        assert!(rx.open(&req).is_none());
+
+        let rep = rx.seal_echo(true, b"t=1");
+        match tx.open(&rep) {
             Some(Incoming::EchoReply(p)) => assert_eq!(p, b"t=1"),
             _ => panic!(),
         }
+        // Replaying the same EchoReply must be rejected.
+        assert!(tx.open(&rep).is_none());
+    }
+
+    #[test]
+    fn forged_high_counter_does_not_poison_replay_window() {
+        let (tx, rx) = pair();
+        let p1 = tx.seal_echo(false, b"1");
+        let p2 = tx.seal_echo(false, b"2");
+        let mut forged = p2.clone();
+        // Tamper counter to huge value (fails AEAD tag).
+        forged[1..9].copy_from_slice(&999_999u64.to_be_bytes());
+        assert!(rx.open(&forged).is_none());
+        // Legitimate out-of-order packets still succeed once each.
+        assert!(rx.open(&p2).is_some());
+        assert!(rx.open(&p1).is_some());
+        assert!(rx.open(&p1).is_none());
     }
 }

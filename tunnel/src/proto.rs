@@ -124,6 +124,9 @@ fn take_u32(buf: &[u8], pos: &mut usize) -> Option<u32> {
     take::<4>(buf, pos).map(u32::from_be_bytes)
 }
 
+/// Minimum wire length of `Frame::Hello` (>= 37-byte IPv6 `Challenge`) to prevent UDP amplification.
+pub const HELLO_MIN_LEN: usize = 40;
+
 impl Frame {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(128);
@@ -132,6 +135,7 @@ impl Frame {
             Frame::Hello { version } => {
                 out.push(T_HELLO);
                 out.push(*version);
+                out.resize(HELLO_MIN_LEN, 0);
             }
             Frame::Challenge { nonce, addr } => {
                 out.push(T_CHALLENGE);

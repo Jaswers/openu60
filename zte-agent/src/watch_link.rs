@@ -294,6 +294,15 @@ pub fn start(state: Arc<AppState>) {
     });
 }
 
+fn url_path(url: &str) -> &str {
+    let without_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let path_and_query = match without_scheme.find('/') {
+        Some(i) => &without_scheme[i..],
+        None => "/",
+    };
+    path_and_query.split('?').next().unwrap_or("/")
+}
+
 pub(crate) fn signed_post(
     client: &reqwest::blocking::Client,
     identity: &openu60_tunnel::identity::Identity,
@@ -301,8 +310,9 @@ pub(crate) fn signed_post(
     body: &str,
 ) -> Result<Value, String> {
     let ts = now().to_string();
+    let path = url_path(url);
     let digest = hex::encode(ring::digest::digest(&ring::digest::SHA256, body.as_bytes()));
-    let sig = identity.sign(format!("openu60-link\n{ts}\n{digest}").as_bytes());
+    let sig = identity.sign(format!("openu60-link\n{path}\n{ts}\n{digest}").as_bytes());
     let resp = client
         .post(url)
         .header("content-type", "application/json")

@@ -4,12 +4,13 @@
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bytes::Bytes;
 use quinn::{Connection, RecvStream, SendStream};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 
 use crate::mux::Mux;
 use crate::voice::{Incoming, VoiceChannel};
@@ -50,7 +51,7 @@ pub async fn pump(mut send: SendStream, mut recv: RecvStream, tcp: TcpStream) {
 }
 
 /// Router side: serve one phone's connection until it closes. An unpaired phone gets the
-/// bootstrap port and no audio.
+/// bootstrap port, tight stream concurrency, and no audio.
 pub async fn device_serve(conn: Connection, mux: Arc<Mux>, ports: DevicePorts, paired: bool) {
     let peer = conn.remote_address();
     let voice = if paired {
@@ -59,10 +60,19 @@ pub async fn device_serve(conn: Connection, mux: Arc<Mux>, ports: DevicePorts, p
         None
     };
     let tcp_port = if paired { ports.http } else { ports.bootstrap };
+    let stream_limit = Arc::new(Semaphore::new(if paired { 32 } else { 4 }));
     loop {
         match conn.accept_bi().await {
             Ok((send, recv)) => {
-                tokio::spawn(device_stream(send, recv, tcp_port, paired));
+                let Ok(permit) = Arc::clone(&stream_limit).try_acquire_owned() else {
+                    let mut send = send;
+                    let _ = send.reset(quinn::VarInt::from_u32(3));
+                    continue;
+                };
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    device_stream(send, recv, tcp_port, paired).await;
+                });
             }
             Err(e) => {
                 log::info!("connection from {peer} closed: {e}");
@@ -78,7 +88,12 @@ pub async fn device_serve(conn: Connection, mux: Arc<Mux>, ports: DevicePorts, p
 
 async fn device_stream(mut send: SendStream, mut recv: RecvStream, http_port: u16, paired: bool) {
     let mut kind = [0u8; 1];
-    if recv.read_exact(&mut kind).await.is_err() {
+    if tokio::time::timeout(Duration::from_secs(5), recv.read_exact(&mut kind))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_none()
+    {
         return;
     }
     if kind[0] == KIND_PING {

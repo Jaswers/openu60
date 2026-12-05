@@ -2,6 +2,7 @@
 # Full eMMC backup of the U60 Pro over ADB: mmcblk0 (~7.6 GB) plus the two 4 MB boot areas.
 # Also saves the GPT partition listing and key UCI config so the firmware state is on record.
 set -u
+umask 077
 OUT="${1:-./backup-$(date +%Y%m%d-%H%M%S)}"
 mkdir -p "$OUT"
 adb devices | grep -qw device || { echo "no adb device; run ./01_enable_adb.sh first" >&2; exit 1; }

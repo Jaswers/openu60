@@ -2,7 +2,9 @@
 //! hand their streams to the local HTTP API and voice bridge.
 
 use std::collections::{HashMap, HashSet};
+use std::hint::black_box;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -56,9 +58,24 @@ impl Default for DeviceConfig {
 /// Unpaired phones may open at most this many connections per minute (password guessing is
 /// throttled again at the bootstrap port).
 const UNPAIRED_PER_MINUTE: usize = 20;
+/// Maximum concurrent unpaired (bootstrap-only) QUIC connections.
+const UNPAIRED_MAX_CONCURRENT: usize = 6;
+/// Hard lifetime cap for unpaired (bootstrap-only) connections.
+const UNPAIRED_MAX_LIFETIME: Duration = Duration::from_secs(180);
 /// How long the router waits for a new relay to accept its registration before giving up and
 /// keeping the old one.
 const RELAY_VERIFY_SECS: u64 = 8;
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= black_box(x ^ y);
+    }
+    black_box(diff) == 0
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Peer {
@@ -82,6 +99,11 @@ pub struct ConnInfo {
     pub since: u64,
 }
 
+struct ActiveConn {
+    info: ConnInfo,
+    conn: quinn::Connection,
+}
+
 pub struct DeviceService {
     dir: PathBuf,
     identity: Arc<Identity>,
@@ -91,7 +113,8 @@ pub struct DeviceService {
     runtime: Runtime,
     tasks: Mutex<HashMap<String, JoinHandle<()>>>,
     relays: Mutex<HashMap<String, Arc<Mux>>>,
-    conns: Arc<Mutex<HashMap<u64, ConnInfo>>>,
+    conns: Arc<Mutex<HashMap<u64, ActiveConn>>>,
+    next_conn_id: Arc<AtomicU64>,
     unpaired_recent: Arc<Mutex<std::collections::VecDeque<std::time::Instant>>>,
     #[cfg(feature = "mdns")]
     mdns: Mutex<Option<crate::mdns::Advertiser>>,
@@ -111,7 +134,13 @@ impl DeviceService {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
-        let peers: Vec<Peer> = std::fs::read(dir.join("peers.json"))
+        let peers_path = dir.join("peers.json");
+        #[cfg(unix)]
+        if peers_path.exists() {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&peers_path, std::fs::Permissions::from_mode(0o600));
+        }
+        let peers: Vec<Peer> = std::fs::read(&peers_path)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
@@ -134,6 +163,7 @@ impl DeviceService {
             tasks: Mutex::new(HashMap::new()),
             relays: Mutex::new(HashMap::new()),
             conns: Arc::new(Mutex::new(HashMap::new())),
+            next_conn_id: Arc::new(AtomicU64::new(1)),
             unpaired_recent: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             #[cfg(feature = "mdns")]
             mdns: Mutex::new(None),
@@ -198,7 +228,7 @@ impl DeviceService {
         if let Some(mux) = self.relays.lock().unwrap().remove(relay) {
             mux.close();
         }
-        self.conns.lock().unwrap().retain(|_, c| c.relay != relay);
+        self.conns.lock().unwrap().retain(|_, c| c.info.relay != relay);
     }
 
     fn relay_registered(&self, relay: &str) -> bool {
@@ -282,16 +312,14 @@ impl DeviceService {
         let accept = {
             let endpoint = endpoint.clone();
             let conns = Arc::clone(&self.conns);
+            let next_conn_id = Arc::clone(&self.next_conn_id);
             let me = Arc::clone(&self);
             let mux = Arc::clone(&mux);
             let relay = relay.clone();
             async move {
-                let mut seq = 0u64;
                 while let Some(incoming) = endpoint.accept().await {
-                    seq += 1;
-                    let id = seq;
+                    let id = next_conn_id.fetch_add(1, Ordering::Relaxed);
                     let conns = Arc::clone(&conns);
-                    let peers = me.peers_snapshot();
                     let me = Arc::clone(&me);
                     let mux = Arc::clone(&mux);
                     let relay = relay.clone();
@@ -303,32 +331,50 @@ impl DeviceService {
                                 return;
                             }
                         };
+                        let peers = me.peers_snapshot();
                         let key = peer_key(&conn).map(hex::encode).unwrap_or_default();
                         let paired = peers.iter().any(|p| p.key == key);
                         let name = peers.iter().find(|p| p.key == key).map(|p| p.name.clone()).unwrap_or_default();
                         let remote = conn.remote_address();
                         let path = if crate::proto::link_of(&remote).is_some() { "relay" } else { "direct" };
-                        if !paired && !me.admit_unpaired() {
-                            log::warn!("too many unpaired phones; dropping {remote}");
-                            conn.close(1u32.into(), b"busy");
-                            return;
+                        if !paired {
+                            let active_unpaired = conns.lock().unwrap().values().filter(|c| !c.info.paired).count();
+                            if active_unpaired >= UNPAIRED_MAX_CONCURRENT || !me.admit_unpaired() {
+                                log::warn!("too many unpaired phones; dropping {remote}");
+                                conn.close(1u32.into(), b"busy");
+                                return;
+                            }
                         }
                         log::info!(
                             "phone {name} ({}) connected via {path} {remote}{}",
                             &key[..key.len().min(12)],
                             if paired { "" } else { " [unpaired: bootstrap only]" }
                         );
-                        conns.lock().unwrap().insert(id, ConnInfo {
-                            peer: key,
-                            name,
-                            paired,
-                            remote: remote.to_string(),
-                            path: path.to_string(),
-                            relay: relay.clone(),
-                            since: now(),
+                        conns.lock().unwrap().insert(id, ActiveConn {
+                            info: ConnInfo {
+                                peer: key,
+                                name,
+                                paired,
+                                remote: remote.to_string(),
+                                path: path.to_string(),
+                                relay: relay.clone(),
+                                since: now(),
+                            },
+                            conn: conn.clone(),
                         });
                         let ports = forward::DevicePorts { http: cfg.http_port, bootstrap: cfg.bootstrap_port, voice: cfg.voice_port };
-                        forward::device_serve(conn, Arc::clone(&mux), ports, paired).await;
+                        if paired {
+                            forward::device_serve(conn, Arc::clone(&mux), ports, true).await;
+                        } else if tokio::time::timeout(
+                            UNPAIRED_MAX_LIFETIME,
+                            forward::device_serve(conn.clone(), Arc::clone(&mux), ports, false),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            log::info!("unpaired phone {remote} session expired");
+                            conn.close(3u32.into(), b"bootstrap timeout");
+                        }
                         conns.lock().unwrap().remove(&id);
                         if let Some(link) = crate::proto::link_of(&remote) {
                             mux.close_link(link).await;
@@ -383,9 +429,9 @@ impl DeviceService {
 
     fn persist(&self) -> Result<(), String> {
         let cfg = serde_json::to_vec_pretty(&*self.config.lock().unwrap()).map_err(|e| e.to_string())?;
-        std::fs::write(self.dir.join("config.json"), cfg).map_err(|e| format!("write config: {e}"))?;
+        identity::write_private(&self.dir.join("config.json"), &cfg)?;
         let peers = serde_json::to_vec_pretty(&*self.peers.lock().unwrap()).map_err(|e| e.to_string())?;
-        std::fs::write(self.dir.join("peers.json"), peers).map_err(|e| format!("write peers: {e}"))?;
+        identity::write_private(&self.dir.join("peers.json"), &peers)?;
         Ok(())
     }
 
@@ -424,7 +470,7 @@ impl DeviceService {
             .lock()
             .unwrap()
             .values()
-            .map(|c| serde_json::to_value(c).unwrap_or(Value::Null))
+            .map(|c| serde_json::to_value(&c.info).unwrap_or(Value::Null))
             .collect();
         let mut v = self.info();
         v["relays_status"] = Value::Array(relays);
@@ -461,20 +507,45 @@ impl DeviceService {
         Ok(info)
     }
 
-    /// True for the permanent token of a bound device.
+    /// True for the permanent token of a bound device (constant-time scan).
     pub fn validate_token(&self, token: &str) -> bool {
-        !token.is_empty() && self.peers.lock().unwrap().iter().any(|p| p.token.as_deref() == Some(token))
+        if token.is_empty() {
+            return false;
+        }
+        let peers = self.peers.lock().unwrap();
+        let mut matched = false;
+        for p in peers.iter() {
+            if let Some(t) = p.token.as_deref() {
+                if ct_eq(t.as_bytes(), token.as_bytes()) {
+                    matched = true;
+                }
+            }
+        }
+        matched
     }
 
     pub fn unpair(self: &Arc<Self>, key_hex: &str) -> Result<bool, String> {
+        let target = key_hex.trim();
         let removed = {
             let mut peers = self.peers.lock().unwrap();
             let before = peers.len();
-            peers.retain(|p| !p.key.eq_ignore_ascii_case(key_hex.trim()));
+            peers.retain(|p| !p.key.eq_ignore_ascii_case(target));
             before != peers.len()
         };
         self.refresh_allowed();
         self.persist()?;
+        // Immediately terminate any live QUIC tunnels owned by the revoked peer.
+        let to_close: Vec<quinn::Connection> = self
+            .conns
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|c| c.info.peer.eq_ignore_ascii_case(target))
+            .map(|c| c.conn.clone())
+            .collect();
+        for conn in to_close {
+            conn.close(2u32.into(), b"unpaired");
+        }
         Ok(removed)
     }
 
@@ -591,4 +662,35 @@ fn peer_key(conn: &quinn::Connection) -> Option<PubKey> {
     let identity = conn.peer_identity()?;
     let certs = identity.downcast::<Vec<rustls_pki_types::CertificateDer<'static>>>().ok()?;
     tls::public_key_of_cert(certs.first()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peers_file_is_0600_and_tokens_revoke_on_unpair() {
+        let dir = std::env::temp_dir().join(format!("ou60-dev-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let svc = DeviceService::new(dir.clone()).unwrap();
+        let phone = Identity::generate().unwrap();
+        let key_hex = hex::encode(phone.public);
+
+        let info = svc.pair(&key_hex, "TestPhone").unwrap();
+        let token = info["device_token"].as_str().unwrap().to_string();
+        assert!(svc.validate_token(&token));
+        assert!(!svc.validate_token(""));
+        assert!(!svc.validate_token("wrong"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join("peers.json")).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "peers.json must be mode 0600");
+        }
+
+        assert!(svc.unpair(&key_hex).unwrap());
+        assert!(!svc.validate_token(&token));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

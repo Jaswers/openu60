@@ -14,12 +14,13 @@
 set -u
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin:$PATH
 BASE="${OPENU60_BASE:-https://github.com/Yakultt-t/openu60/releases/download/router-update}"
-WORK=/tmp/openu60-net
+WORK=$(mktemp -d /tmp/openu60-net.XXXXXX)
 NEW=/data/local/tmp/openu60-new
 PUBKEY='-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAJeAflwHeTHAxEi+kmBVVpcj8GEtHe6/reoNvMcx2AE8=
 -----END PUBLIC KEY-----'
 umask 077
+trap 'rm -rf "$WORK"' EXIT
 
 step() { echo "@@STEP $1 $2"; }
 ok() { echo "@@OK $*"; }
@@ -41,7 +42,7 @@ cmd_status() {
     [ -x /data/openu60/screen/openu60-screen ] && echo "screen=yes" || echo "screen=no"
     tok=$(cat /tmp/openu60-local.token 2>/dev/null)
     if [ -n "$tok" ]; then
-        st=$(curl -s -m 5 -H "Authorization: Bearer $tok" http://127.0.0.1:9090/api/update/status 2>/dev/null)
+        st=$(printf 'header = "Authorization: Bearer %s"\n' "$tok" | curl -s -m 5 -K - http://127.0.0.1:9090/api/update/status 2>/dev/null)
         [ -n "$st" ] && {
             channel=$(echo "$st" | jsonfilter -e '@.data.channel' 2>/dev/null)
             build=$(echo "$st" | jsonfilter -e '@.data.build' 2>/dev/null)
@@ -50,7 +51,7 @@ cmd_status() {
             echo "build=$build"
         }
     fi
-    latest=$(curl -fsL -m 15 "$BASE/manifest.json" 2>/dev/null | jsonfilter -e '@.version' -e '@.build' 2>/dev/null | tr '\n' ' ')
+    latest=$(curl -fsL --proto =https --proto-redir =https -m 15 "$BASE/manifest.json" 2>/dev/null | jsonfilter -e '@.version' -e '@.build' 2>/dev/null | tr '\n' ' ')
     echo "latest=$latest"
     lb=$(echo "$latest" | awk '{print $2}')
     case "${channel:-}" in public|relay)
@@ -62,7 +63,7 @@ cmd_status() {
 # app's update page). Only for official builds (channel public / relay).
 api() { # method path
     tok=$(cat /tmp/openu60-local.token 2>/dev/null)
-    curl -s -m 60 -X "$1" -H "Authorization: Bearer $tok" "http://127.0.0.1:9090$2" 2>/dev/null
+    printf 'header = "Authorization: Bearer %s"\n' "$tok" | curl -s -m 60 -X "$1" -K - "http://127.0.0.1:9090$2" 2>/dev/null
 }
 
 cmd_ota() {
@@ -145,9 +146,9 @@ cmd_install() {
     echo "硬件版本：$(uci -q get zwrt_common_info.common_config.hardware_version)"
 
     step 2/$total "下载并校验更新清单"
-    rm -rf "$WORK"; mkdir -p "$WORK"
-    curl -fsL -m 60 -o "$WORK/manifest.json" "$BASE/manifest.json" || fail "下载失败，请检查路由器能否访问 GitHub"
-    curl -fsL -m 60 -o "$WORK/manifest.sig" "$BASE/manifest.json.sig" || fail "下载签名失败"
+    mkdir -p "$WORK"
+    curl -fsL --proto =https --proto-redir =https -m 60 -o "$WORK/manifest.json" "$BASE/manifest.json" || fail "下载失败，请检查路由器能否访问 GitHub"
+    curl -fsL --proto =https --proto-redir =https -m 60 -o "$WORK/manifest.sig" "$BASE/manifest.json.sig" || fail "下载签名失败"
     printf '%s\n' "$PUBKEY" > "$WORK/key.pem"
     base64 -d "$WORK/manifest.sig" > "$WORK/manifest.bin" 2>/dev/null
     openssl pkeyutl -verify -pubin -inkey "$WORK/key.pem" -rawin -in "$WORK/manifest.json" -sigfile "$WORK/manifest.bin" >/dev/null 2>&1 \
@@ -169,7 +170,7 @@ cmd_install() {
         [ "$name" = openu60-screen ] && [ "$noscreen" = noscreen ] && { echo "跳过触摸屏程序"; continue; }
         case "$url" in https://*) ;; *) fail "不安全的下载地址" ;; esac
         echo "下载 $name"
-        curl -fsL -m 300 -o "$NEW/$name" "$url" || fail "下载 $name 失败"
+        curl -fsL --proto =https --proto-redir =https -m 300 -o "$NEW/$name" "$url" || fail "下载 $name 失败"
         [ "$(sha256sum "$NEW/$name" | cut -d' ' -f1)" = "$sum" ] || fail "$name 校验不对，已停止"
     done
     ok "全部文件校验通过"

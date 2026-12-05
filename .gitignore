@@ -1,6 +1,7 @@
 /target/
 /zte-agent/web-dist/
 /web-admin/node_modules/
+/.pnpm-store/
 .claude/
 .agents/
 skills-lock.json

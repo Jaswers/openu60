@@ -83,8 +83,11 @@ open(os.path.join(r, "manifest.json"), "w").write(json.dumps(m, ensure_ascii=Fal
 EOF
 openssl pkeyutl -sign -inkey "$SIGNING_KEY" -rawin -in "$R/manifest.json" -out "$R/manifest.sig.bin"
 base64 < "$R/manifest.sig.bin" | tr -d '\n' > "$R/manifest.json.sig"; rm "$R/manifest.sig.bin"
+openssl pkeyutl -sign -inkey "$SIGNING_KEY" -rawin -in "$R/openu60-netinstall.sh" -out "$R/netinstall.sig.bin"
+base64 < "$R/netinstall.sig.bin" | tr -d '\n' > "$R/openu60-netinstall.sh.sig"; rm "$R/netinstall.sig.bin"
 openssl pkey -in "$SIGNING_KEY" -pubout -out "$OUT/pub.pem"
-openssl pkeyutl -verify -pubin -inkey "$OUT/pub.pem" -rawin -in "$R/manifest.json" -sigfile <(base64 -d < "$R/manifest.json.sig") >/dev/null || { echo "signature check failed"; exit 1; }
+openssl pkeyutl -verify -pubin -inkey "$OUT/pub.pem" -rawin -in "$R/manifest.json" -sigfile <(base64 -d < "$R/manifest.json.sig") >/dev/null || { echo "manifest signature check failed"; exit 1; }
+openssl pkeyutl -verify -pubin -inkey "$OUT/pub.pem" -rawin -in "$R/openu60-netinstall.sh" -sigfile <(base64 -d < "$R/openu60-netinstall.sh.sig") >/dev/null || { echo "netinstall signature check failed"; exit 1; }
 rm "$OUT/pub.pem"
 
 [ "${SKIP_INSTALLERS:-0}" = 1 ] && { echo "OK (router files only)"; exit 0; }

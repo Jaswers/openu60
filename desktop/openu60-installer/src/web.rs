@@ -23,7 +23,21 @@ fn sha_upper(s: &str) -> String {
     hex::encode_upper(Sha256::digest(s.as_bytes()))
 }
 
+fn validate_gateway(gw: &str) -> Result<(), String> {
+    if gw.is_empty() || gw.len() > 253 {
+        return Err(format!("路由器地址无效：{gw}"));
+    }
+    if !gw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
+    {
+        return Err(format!("路由器地址包含非法字符：{gw}"));
+    }
+    Ok(())
+}
+
 fn call(a: &ureq::Agent, gw: &str, session: &str, object: &str, method: &str, params: Value) -> Result<Value, String> {
+    validate_gateway(gw)?;
     let ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let url = format!("http://{gw}/ubus/?t={ms}");
     let body = json!([{"jsonrpc": "2.0", "id": 1, "method": "call", "params": [session, object, method, params]}]);
@@ -104,5 +118,22 @@ pub fn find_str(v: &Value, key: &str) -> Option<String> {
         }
         Value::Array(a) => a.iter().find_map(|x| find_str(x, key)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_gateway;
+
+    #[test]
+    fn validates_gateway_hosts() {
+        assert!(validate_gateway("192.168.0.1").is_ok());
+        assert!(validate_gateway("192.168.0.1:8080").is_ok());
+        assert!(validate_gateway("router.local").is_ok());
+        assert!(validate_gateway("").is_err());
+        assert!(validate_gateway("192.168.0.1/evil").is_err());
+        assert!(validate_gateway("user@evil.com").is_err());
+        assert!(validate_gateway("192.168.0.1?x=1").is_err());
+        assert!(validate_gateway("192.168.0.1\r\nX-Hdr: 1").is_err());
     }
 }

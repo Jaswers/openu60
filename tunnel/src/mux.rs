@@ -82,8 +82,13 @@ pub struct Mux {
     events: mpsc::UnboundedSender<MuxEvent>,
     stop: watch::Sender<bool>,
     /// Voice packets bypass quinn: delivered to whoever registered for the peer address.
-    voice: Mutex<HashMap<SocketAddr, mpsc::UnboundedSender<Bytes>>>,
+    voice: Mutex<HashMap<SocketAddr, mpsc::Sender<Bytes>>>,
 }
+
+/// Hard cap on tracked relay links per mux to bound router memory.
+const MAX_LINKS: usize = 64;
+/// Bounded per-peer voice receive queue (older bursts drop rather than growing heap).
+const VOICE_QUEUE_CAP: usize = 128;
 
 impl fmt::Debug for Mux {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -190,8 +195,8 @@ impl Mux {
     }
 
     /// Voice packets from `peer` (a direct or virtual address) will arrive on the receiver.
-    pub fn register_voice(&self, peer: SocketAddr) -> mpsc::UnboundedReceiver<Bytes> {
-        let (tx, rx) = mpsc::unbounded_channel();
+    pub fn register_voice(&self, peer: SocketAddr) -> mpsc::Receiver<Bytes> {
+        let (tx, rx) = mpsc::channel(VOICE_QUEUE_CAP);
         self.voice.lock().unwrap().insert(peer, tx);
         rx
     }
@@ -213,7 +218,7 @@ impl Mux {
     fn dispatch_voice(&self, from: SocketAddr, data: Bytes) {
         let voice = self.voice.lock().unwrap();
         if let Some(tx) = voice.get(&from) {
-            let _ = tx.send(data);
+            let _ = tx.try_send(data);
         }
     }
 
@@ -328,7 +333,7 @@ impl Mux {
             Frame::Link { token, link, peer, peer_role } if from_relay => {
                 let accepted = {
                     let mut s = self.session.lock().unwrap();
-                    if s.token == Some(token) {
+                    if s.token == Some(token) && (s.links.contains_key(&link) || s.links.len() < MAX_LINKS) {
                         s.links.insert(link, LinkInfo { peer, peer_role, direct: None });
                         true
                     } else {

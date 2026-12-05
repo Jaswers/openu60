@@ -305,3 +305,47 @@ async fn nearest_relay_first() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unpair_closes_active_tunnel_immediately() {
+    let relay = Relay::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let relay_addr = relay.local_addr().unwrap();
+    tokio::spawn(relay.serve());
+
+    let http_port = fake_agent("main").await;
+    let bootstrap_port = fake_agent("bootstrap").await;
+    let voice_port = fake_voice().await;
+    let dir = std::env::temp_dir().join(format!("ou60-e2e-{}-unpair", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        format!("{{\"enabled\":true,\"relays\":[\"{relay_addr}\"],\"http_port\":{http_port},\"voice_port\":{voice_port},\"bootstrap_port\":{bootstrap_port}}}"),
+    )
+    .unwrap();
+    let device = DeviceService::new(dir.clone()).unwrap();
+    let phone = Arc::new(Identity::generate().unwrap());
+    let key_hex = hex::encode(phone.public);
+    device.pair(&key_hex, "revokable").unwrap();
+    device.start();
+
+    let params = PhoneParams {
+        relays: vec![relay_addr.to_string()],
+        device_id: device.identity().device_id(),
+        device_key: device.identity().public,
+        tcp_port: 0,
+        udp_port: 0,
+        force_relay: true,
+    };
+    let tunnel = tokio::time::timeout(Duration::from_secs(20), PhoneTunnel::connect(phone, params))
+        .await
+        .expect("connect timed out")
+        .expect("connect failed");
+    assert!(tunnel.info().paired);
+
+    assert!(device.unpair(&key_hex).unwrap());
+    tokio::time::timeout(Duration::from_secs(3), tunnel.closed())
+        .await
+        .expect("active tunnel did not close after unpair");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

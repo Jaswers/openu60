@@ -16,24 +16,27 @@
 //! router (see zte-agent/src/watch_link.rs); the gateway only sees sizes and the router id.
 //!
 //! Configuration (environment):
-//!   PUSHGW_LISTEN      address, default 0.0.0.0:443
-//!   PUSHGW_CERT/KEY    TLS certificate chain and key (PEM)
-//!   PUSHGW_APNS_KEY    Apple .p8 key file (optional: without it only the watch link runs)
+//!   PUSHGW_LISTEN       address, default 0.0.0.0:443
+//!   PUSHGW_CERT/KEY     TLS certificate chain and key (PEM)
+//!   PUSHGW_APNS_KEY     Apple .p8 key file (optional: without it only the watch link runs)
 //!   PUSHGW_KEY_ID, PUSHGW_TEAM_ID, PUSHGW_BUNDLE_ID
-//!   PUSHGW_FILES       directory served read-only at GET /files/<name> (optional)
+//!   PUSHGW_ALLOWED_KEYS comma-separated 64-hex router Ed25519 public keys (strongly recommended)
+//!   PUSHGW_FILES        directory served read-only at GET /files/<name> (optional)
 //!
 //! Files (`/files/<name>`): a plain download mirror, for places that cannot reach GitHub. It
 //! holds the signed router-update manifest with its files, and the installers. Nothing here
 //! needs to be trusted: routers check the manifest's signature and every file's SHA-256.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::{Bytes, Incoming};
+use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
@@ -43,11 +46,13 @@ use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::io::{AsyncRead, ReadBuf};
 use tokio::net::TcpListener;
-use tokio::sync::{oneshot, Notify};
+use tokio::sync::{oneshot, Notify, Semaphore};
 use tokio_rustls::TlsAcceptor;
 
 const MAX_BODY: usize = 8 * 1024;
+const MAX_POLL_BODY: usize = 1024;
 const MAX_SKEW: u64 = 300;
 /// Requests per router: a burst of 60, refilled at one per second.
 const BURST: f64 = 60.0;
@@ -55,6 +60,78 @@ const REFILL_PER_SEC: f64 = 1.0;
 /// Distinct device tokens one router may push to per day (a household has a few phones).
 const TOKENS_PER_DAY: usize = 30;
 const JWT_LIFETIME: u64 = 40 * 60;
+/// Per-IP rate limits for router endpoints (stops ephemeral-key rate-limit bypass).
+const ROUTER_IP_BURST: f64 = 90.0;
+const ROUTER_IP_REFILL: f64 = 2.0;
+/// Hard caps on in-memory tables and concurrent connections.
+const MAX_CONNS: usize = 256;
+const MAX_ROUTERS: usize = 10_000;
+const MAX_MAILBOXES: usize = 10_000;
+const MAX_HEARTBEATS: usize = 10_000;
+const MAX_IP_BUCKETS: usize = 32_768;
+const MAX_SEEN_SIGS: usize = 32_768;
+const FILE_CHUNK_SIZE: usize = 64 * 1024;
+
+struct FileBody {
+    file: tokio::fs::File,
+    remaining: u64,
+    buf: Vec<u8>,
+}
+
+impl FileBody {
+    fn new(file: tokio::fs::File, len: u64) -> Self {
+        Self { file, remaining: len, buf: vec![0u8; FILE_CHUNK_SIZE] }
+    }
+}
+
+enum RespBody {
+    Full(Full<Bytes>),
+    File(FileBody),
+}
+
+impl Body for RespBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.get_mut() {
+            RespBody::Full(f) => match Pin::new(f).poll_frame(cx) {
+                Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
+                Poll::Ready(Some(Err(never))) => match never {},
+                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            },
+            RespBody::File(fb) => {
+                if fb.remaining == 0 {
+                    return Poll::Ready(None);
+                }
+                let to_read = (fb.remaining as usize).min(fb.buf.len());
+                let mut read_buf = ReadBuf::new(&mut fb.buf[..to_read]);
+                match Pin::new(&mut fb.file).poll_read(cx, &mut read_buf) {
+                    Poll::Ready(Ok(())) => {
+                        let filled = read_buf.filled();
+                        if filled.is_empty() {
+                            fb.remaining = 0;
+                            Poll::Ready(None)
+                        } else {
+                            fb.remaining = fb.remaining.saturating_sub(filled.len() as u64);
+                            Poll::Ready(Some(Ok(Frame::data(Bytes::copy_from_slice(filled)))))
+                        }
+                    }
+                    Poll::Ready(Err(e)) => Poll::Ready(Some(Err(e))),
+                    Poll::Pending => Poll::Pending,
+                }
+            }
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            RespBody::Full(f) => f.size_hint(),
+            RespBody::File(fb) => SizeHint::with_exact(fb.remaining),
+        }
+    }
+}
 
 struct Apns {
     key: SigningKey,
@@ -74,15 +151,19 @@ struct Limits {
 
 struct Gateway {
     apns: Option<Apns>,
+    /// Optional router Ed25519 public-key allowlist (`PUSHGW_ALLOWED_KEYS`).
+    allowed_keys: Option<HashSet<[u8; 32]>>,
     limits: Mutex<HashMap<[u8; 32], Limits>>,
+    ip_limits: Mutex<HashMap<IpAddr, (f64, Instant)>>,
+    seen_sigs: Mutex<HashMap<[u8; 32], Instant>>,
     links: Mutex<HashMap<String, Arc<Mailbox>>>,
-    watch_limits: Mutex<HashMap<std::net::IpAddr, (f64, Instant)>>,
+    watch_limits: Mutex<HashMap<IpAddr, (f64, Instant)>>,
     heartbeats: Mutex<HashMap<String, Heartbeat>>,
     /// Directory behind `/files/`, if any.
     files: Option<std::path::PathBuf>,
 }
 
-/// Largest file `/files/` hands out (it is read into memory).
+/// Largest file `/files/` hands out (streamed in 64 KiB chunks).
 const MAX_FILE: u64 = 64 * 1024 * 1024;
 
 /// A name `/files/` may serve: one path component of plain characters, never hidden.
@@ -234,12 +315,86 @@ impl Apns {
     }
 }
 
+fn parse_allowed_keys(raw: &str) -> Result<HashSet<[u8; 32]>, String> {
+    let mut set = HashSet::new();
+    for item in raw.split([',', '\n', ' ']).map(str::trim).filter(|s| !s.is_empty()) {
+        let bytes: [u8; 32] = hex::decode(item)
+            .ok()
+            .and_then(|v| v.try_into().ok())
+            .ok_or_else(|| format!("invalid Ed25519 key in PUSHGW_ALLOWED_KEYS: {item}"))?;
+        set.insert(bytes);
+    }
+    Ok(set)
+}
+
 impl Gateway {
+    fn key_allowed(&self, key: &[u8; 32]) -> bool {
+        match &self.allowed_keys {
+            Some(set) => set.contains(key),
+            None => true,
+        }
+    }
+
+    /// Per-IP token bucket for router endpoints, bounded to `MAX_IP_BUCKETS`.
+    fn admit_router_ip(&self, ip: IpAddr) -> bool {
+        let mut all = self.ip_limits.lock().unwrap();
+        if all.len() >= MAX_IP_BUCKETS && !all.contains_key(&ip) {
+            all.retain(|_, (_, t)| t.elapsed() < Duration::from_secs(600));
+            if all.len() >= MAX_IP_BUCKETS {
+                return false;
+            }
+        }
+        let (bucket, at) = all.entry(ip).or_insert((ROUTER_IP_BURST, Instant::now()));
+        *bucket = (*bucket + at.elapsed().as_secs_f64() * ROUTER_IP_REFILL).min(ROUTER_IP_BURST);
+        *at = Instant::now();
+        if *bucket < 1.0 {
+            return false;
+        }
+        *bucket -= 1.0;
+        true
+    }
+
+    /// Rejects replayed signed requests within the `2 * MAX_SKEW` validity window.
+    fn record_sig(&self, label: &str, path: &str, key: &[u8; 32], ts: &str, digest: &str) -> bool {
+        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        ctx.update(label.as_bytes());
+        ctx.update(b"\n");
+        ctx.update(path.as_bytes());
+        ctx.update(b"\n");
+        ctx.update(key);
+        ctx.update(b"\n");
+        ctx.update(ts.as_bytes());
+        ctx.update(b"\n");
+        ctx.update(digest.as_bytes());
+        let d = ctx.finish();
+        let mut fp = [0u8; 32];
+        fp.copy_from_slice(d.as_ref());
+
+        let ttl = Duration::from_secs(MAX_SKEW * 2 + 10);
+        let mut seen = self.seen_sigs.lock().unwrap();
+        if seen.len() >= MAX_SEEN_SIGS {
+            seen.retain(|_, t| t.elapsed() < ttl);
+            if seen.len() >= MAX_SEEN_SIGS {
+                return false;
+            }
+        }
+        if let Some(at) = seen.get(&fp) {
+            if at.elapsed() < ttl {
+                return false;
+            }
+        }
+        seen.insert(fp, Instant::now());
+        true
+    }
+
     /// Token bucket plus distinct-token budget; `Err` carries the reason.
     fn admit(&self, key: &[u8; 32], token: &str) -> Result<(), &'static str> {
         let mut all = self.limits.lock().unwrap();
-        if all.len() > 100_000 {
+        if all.len() >= MAX_ROUTERS && !all.contains_key(key) {
             all.retain(|_, l| l.refilled.elapsed() < Duration::from_secs(86_400));
+            if all.len() >= MAX_ROUTERS {
+                return Err("gateway busy");
+            }
         }
         let day = now() / 86_400;
         let l = all.entry(*key).or_insert_with(|| Limits { bucket: BURST, refilled: Instant::now(), day, tokens: HashSet::new() });
@@ -263,18 +418,28 @@ impl Gateway {
         Ok(())
     }
 
-    fn mailbox(&self, device: &str) -> Arc<Mailbox> {
+    fn mailbox(&self, device: &str) -> Option<Arc<Mailbox>> {
         let mut all = self.links.lock().unwrap();
-        if all.len() > 50_000 {
+        if all.len() >= MAX_MAILBOXES && !all.contains_key(device) {
             all.retain(|_, m| m.state.lock().unwrap().last_poll.map(|t| t.elapsed() < Duration::from_secs(3600)).unwrap_or(false));
+            if all.len() >= MAX_MAILBOXES {
+                return None;
+            }
         }
-        all.entry(device.to_string()).or_default().clone()
+        Some(all.entry(device.to_string()).or_default().clone())
     }
 
-    fn admit_watch(&self, ip: std::net::IpAddr) -> bool {
+    fn existing_mailbox(&self, device: &str) -> Option<Arc<Mailbox>> {
+        self.links.lock().unwrap().get(device).cloned()
+    }
+
+    fn admit_watch(&self, ip: IpAddr) -> bool {
         let mut all = self.watch_limits.lock().unwrap();
-        if all.len() > 100_000 {
+        if all.len() >= MAX_IP_BUCKETS && !all.contains_key(&ip) {
             all.retain(|_, (_, t)| t.elapsed() < Duration::from_secs(600));
+            if all.len() >= MAX_IP_BUCKETS {
+                return false;
+            }
         }
         let (bucket, at) = all.entry(ip).or_insert((WATCH_BURST, Instant::now()));
         *bucket = (*bucket + at.elapsed().as_secs_f64() * WATCH_REFILL).min(WATCH_BURST);
@@ -287,13 +452,17 @@ impl Gateway {
     }
 
     /// Watch side: queue a sealed request for a router and wait for its sealed answer.
-    async fn link_send(&self, req: Request<Incoming>, peer: SocketAddr, device: &str) -> Response<Full<Bytes>> {
+    async fn link_send(&self, req: Request<Incoming>, peer: SocketAddr, device: &str) -> Response<RespBody> {
         if device.len() != 16 || !device.bytes().all(|b| b.is_ascii_hexdigit()) {
             return reply(StatusCode::NOT_FOUND, json!({"error": "unknown router"}));
         }
         if !self.admit_watch(peer.ip()) {
             return reply(StatusCode::TOO_MANY_REQUESTS, json!({"error": "rate limited"}));
         }
+        let device = device.to_ascii_lowercase();
+        let Some(mailbox) = self.existing_mailbox(&device) else {
+            return reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "router offline"}));
+        };
         let body = match Limited::new(req.into_body(), LINK_MAX_REQUEST).collect().await {
             Ok(b) => b.to_bytes(),
             Err(_) => return reply(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": "body too large"})),
@@ -302,8 +471,6 @@ impl Gateway {
             Some(b) if !b.is_empty() => b,
             _ => return reply(StatusCode::BAD_REQUEST, json!({"error": "bad request"})),
         };
-        let device = device.to_ascii_lowercase();
-        let mailbox = self.mailbox(&device);
         let id = hex::encode(rand_bytes::<12>());
         let (tx, rx) = oneshot::channel();
         {
@@ -330,34 +497,49 @@ impl Gateway {
         }
     }
 
-    /// Router side: `/v1/link/poll` (hold until a request arrives) and `/v1/link/reply`.
-    async fn link_router(&self, req: Request<Incoming>, peer: SocketAddr, path: &str) -> Response<Full<Bytes>> {
+    /// Router side: `/v1/link/poll` (hold until a request arrives), `/v1/link/reply`, and `/v1/heartbeat`.
+    async fn link_router(&self, req: Request<Incoming>, peer: SocketAddr, path: &str) -> Response<RespBody> {
+        if !self.admit_router_ip(peer.ip()) {
+            return reply(StatusCode::TOO_MANY_REQUESTS, json!({"error": "rate limited"}));
+        }
         let header = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
         let (Some(key_hex), Some(ts), Some(sig_hex)) = (header("x-openu60-key"), header("x-openu60-time"), header("x-openu60-sig")) else {
             return reply(StatusCode::UNAUTHORIZED, json!({"error": "missing signature"}));
         };
-        let body = match Limited::new(req.into_body(), LINK_MAX_REPLY + 1024).collect().await {
-            Ok(b) => b.to_bytes(),
-            Err(_) => return reply(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": "body too large"})),
-        };
+        // Validate key, allowlist, and timestamp skew BEFORE buffering the request body.
         let key: [u8; 32] = match hex::decode(&key_hex).ok().and_then(|k| k.try_into().ok()) {
             Some(k) => k,
             None => return reply(StatusCode::UNAUTHORIZED, json!({"error": "bad key"})),
         };
+        if !self.key_allowed(&key) {
+            return reply(StatusCode::FORBIDDEN, json!({"error": "router key not allowed"}));
+        }
         let Ok(ts_num) = ts.parse::<u64>() else {
             return reply(StatusCode::UNAUTHORIZED, json!({"error": "bad time"}));
         };
         if now().abs_diff(ts_num) > MAX_SKEW {
             return reply(StatusCode::UNAUTHORIZED, json!({"error": "clock skew", "server_time": now()}));
         }
+        let max_len = match path {
+            "/v1/link/reply" => LINK_MAX_REPLY + 1024,
+            "/v1/heartbeat" => MAX_BODY,
+            _ => MAX_POLL_BODY,
+        };
+        let body = match Limited::new(req.into_body(), max_len).collect().await {
+            Ok(b) => b.to_bytes(),
+            Err(_) => return reply(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": "body too large"})),
+        };
         let digest = hex::encode(ring::digest::digest(&ring::digest::SHA256, &body));
         let sig = hex::decode(&sig_hex).unwrap_or_default();
-        if UnparsedPublicKey::new(&ED25519, key).verify(format!("openu60-link\n{ts}\n{digest}").as_bytes(), &sig).is_err() {
+        let message = format!("openu60-link\n{path}\n{ts}\n{digest}");
+        if UnparsedPublicKey::new(&ED25519, key).verify(message.as_bytes(), &sig).is_err() {
             return reply(StatusCode::UNAUTHORIZED, json!({"error": "bad signature"}));
+        }
+        if !self.record_sig("openu60-link", path, &key, &ts, &digest) {
+            return reply(StatusCode::UNAUTHORIZED, json!({"error": "replayed request"}));
         }
         // Same id the tunnel uses: the first 8 bytes of SHA-256 of the router's key.
         let device = hex::encode(&ring::digest::digest(&ring::digest::SHA256, &key).as_ref()[..8]);
-        let mailbox = self.mailbox(&device);
 
         if path == "/v1/heartbeat" {
             let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -369,6 +551,12 @@ impl Gateway {
                 .collect();
             let back = {
                 let mut all = self.heartbeats.lock().unwrap();
+                if all.len() >= MAX_HEARTBEATS && !all.contains_key(&device) {
+                    all.retain(|_, h| h.last.elapsed() < Duration::from_secs(7 * 86_400));
+                    if all.len() >= MAX_HEARTBEATS {
+                        return reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "gateway busy"}));
+                    }
+                }
                 let entry = all.entry(device.clone()).or_insert(Heartbeat { last: Instant::now(), watchers: Vec::new(), alerted: false });
                 entry.last = Instant::now();
                 entry.watchers = watchers;
@@ -382,6 +570,10 @@ impl Gateway {
             }
             return reply(StatusCode::OK, json!({"ok": true}));
         }
+
+        let Some(mailbox) = self.mailbox(&device) else {
+            return reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "gateway busy"}));
+        };
 
         if path == "/v1/link/reply" {
             let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -465,8 +657,8 @@ impl Gateway {
         }
     }
 
-    /// GET or HEAD `/files/<name>`.
-    async fn file(&self, name: &str, head: bool) -> Response<Full<Bytes>> {
+    /// GET or HEAD `/files/<name>` (streamed in 64 KiB chunks).
+    async fn file(&self, name: &str, head: bool) -> Response<RespBody> {
         let not_found = || reply(StatusCode::NOT_FOUND, json!({"error": "not found"}));
         let Some(dir) = self.files.as_ref().filter(|_| file_name_ok(name)) else { return not_found() };
         let path = dir.join(name);
@@ -476,10 +668,10 @@ impl Gateway {
             return not_found();
         }
         let body = if head {
-            Bytes::new()
+            RespBody::Full(Full::new(Bytes::new()))
         } else {
-            match tokio::fs::read(&path).await {
-                Ok(b) => Bytes::from(b),
+            match tokio::fs::File::open(&path).await {
+                Ok(f) => RespBody::File(FileBody::new(f, meta.len())),
                 Err(_) => return not_found(),
             }
         };
@@ -489,11 +681,11 @@ impl Gateway {
             .header("content-length", meta.len())
             .header("cache-control", "no-cache")
             .header("x-content-type-options", "nosniff")
-            .body(Full::new(body))
+            .body(body)
             .unwrap()
     }
 
-    async fn handle(&self, req: Request<Incoming>, peer: SocketAddr) -> Response<Full<Bytes>> {
+    async fn handle(&self, req: Request<Incoming>, peer: SocketAddr) -> Response<RespBody> {
         if req.method() == Method::GET && req.uri().path() == "/healthz" {
             return reply(
                 StatusCode::OK,
@@ -521,29 +713,38 @@ impl Gateway {
         let Some(apns) = self.apns.as_ref() else {
             return reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "push is not configured on this gateway"}));
         };
+        if !self.admit_router_ip(peer.ip()) {
+            return reply(StatusCode::TOO_MANY_REQUESTS, json!({"error": "rate limited"}));
+        }
         let header = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
         let (Some(key_hex), Some(ts), Some(sig_hex)) = (header("x-openu60-key"), header("x-openu60-time"), header("x-openu60-sig")) else {
             return reply(StatusCode::UNAUTHORIZED, json!({"error": "missing signature"}));
-        };
-        let body = match Limited::new(req.into_body(), MAX_BODY).collect().await {
-            Ok(b) => b.to_bytes(),
-            Err(_) => return reply(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": "body too large"})),
         };
         let key: [u8; 32] = match hex::decode(&key_hex).ok().and_then(|k| k.try_into().ok()) {
             Some(k) => k,
             None => return reply(StatusCode::UNAUTHORIZED, json!({"error": "bad key"})),
         };
+        if !self.key_allowed(&key) {
+            return reply(StatusCode::FORBIDDEN, json!({"error": "router key not allowed"}));
+        }
         let Ok(ts_num) = ts.parse::<u64>() else {
             return reply(StatusCode::UNAUTHORIZED, json!({"error": "bad time"}));
         };
         if now().abs_diff(ts_num) > MAX_SKEW {
             return reply(StatusCode::UNAUTHORIZED, json!({"error": "clock skew", "server_time": now()}));
         }
+        let body = match Limited::new(req.into_body(), MAX_BODY).collect().await {
+            Ok(b) => b.to_bytes(),
+            Err(_) => return reply(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": "body too large"})),
+        };
         let digest = hex::encode(ring::digest::digest(&ring::digest::SHA256, &body));
         let message = format!("openu60-push\n{ts}\n{digest}");
         let sig = hex::decode(&sig_hex).unwrap_or_default();
         if UnparsedPublicKey::new(&ED25519, key).verify(message.as_bytes(), &sig).is_err() {
             return reply(StatusCode::UNAUTHORIZED, json!({"error": "bad signature"}));
+        }
+        if !self.record_sig("openu60-push", "/v1/push", &key, &ts, &digest) {
+            return reply(StatusCode::UNAUTHORIZED, json!({"error": "replayed request"}));
         }
         let push: PushRequest = match serde_json::from_slice(&body) {
             Ok(p) => p,
@@ -574,11 +775,11 @@ fn rand_bytes<const N: usize>() -> [u8; N] {
     out
 }
 
-fn reply(code: StatusCode, body: Value) -> Response<Full<Bytes>> {
+fn reply(code: StatusCode, body: Value) -> Response<RespBody> {
     Response::builder()
         .status(code)
         .header("content-type", "application/json")
-        .body(Full::new(Bytes::from(body.to_string())))
+        .body(RespBody::Full(Full::new(Bytes::from(body.to_string()))))
         .unwrap()
 }
 
@@ -624,6 +825,31 @@ mod tests {
         assert_eq!(content_type("SHA256SUMS"), "text/plain; charset=utf-8");
         assert_eq!(content_type("zte-agent-relay-b11"), "application/octet-stream");
     }
+
+    #[test]
+    fn allowlist_and_replay_protection() {
+        let k1 = [0x11u8; 32];
+        let k2 = [0x22u8; 32];
+        let set = parse_allowed_keys(&hex::encode(k1)).unwrap();
+        let gw = Gateway {
+            apns: None,
+            allowed_keys: Some(set),
+            limits: Mutex::new(HashMap::new()),
+            ip_limits: Mutex::new(HashMap::new()),
+            seen_sigs: Mutex::new(HashMap::new()),
+            links: Mutex::new(HashMap::new()),
+            watch_limits: Mutex::new(HashMap::new()),
+            heartbeats: Mutex::new(HashMap::new()),
+            files: None,
+        };
+        assert!(gw.key_allowed(&k1));
+        assert!(!gw.key_allowed(&k2));
+        assert!(gw.existing_mailbox("0123456789abcdef").is_none());
+        assert!(gw.record_sig("openu60-link", "/v1/link/poll", &k1, "100", "abc"));
+        assert!(!gw.record_sig("openu60-link", "/v1/link/poll", &k1, "100", "abc"));
+        // Same timestamp/digest on another path is a distinct entry (and rejected by signature).
+        assert!(gw.record_sig("openu60-link", "/v1/heartbeat", &k1, "100", "abc"));
+    }
 }
 
 #[tokio::main]
@@ -651,9 +877,25 @@ async fn main() {
             None
         }
     };
+    let allowed_keys = match std::env::var("PUSHGW_ALLOWED_KEYS").ok().filter(|s| !s.trim().is_empty()) {
+        Some(raw) => {
+            let set = parse_allowed_keys(&raw).expect("parse PUSHGW_ALLOWED_KEYS");
+            log(format!("router key allowlist enabled ({} key(s))", set.len()));
+            Some(set)
+        }
+        None => {
+            if apns.is_some() {
+                log("WARNING: PUSHGW_ALLOWED_KEYS is not set; any Ed25519 key may send pushes (IP rate-limited)");
+            }
+            None
+        }
+    };
     let gw = Arc::new(Gateway {
         apns,
+        allowed_keys,
         limits: Mutex::new(HashMap::new()),
+        ip_limits: Mutex::new(HashMap::new()),
+        seen_sigs: Mutex::new(HashMap::new()),
         links: Mutex::new(HashMap::new()),
         watch_limits: Mutex::new(HashMap::new()),
         heartbeats: Mutex::new(HashMap::new()),
@@ -668,15 +910,21 @@ async fn main() {
     let acceptor = if insecure { None } else { Some(tls_acceptor()) };
     let listen = std::env::var("PUSHGW_LISTEN").unwrap_or_else(|_| "0.0.0.0:443".into());
     let listener = TcpListener::bind(&listen).await.expect("bind");
+    let conn_limit = Arc::new(Semaphore::new(MAX_CONNS));
     log(format!("listening on {listen}{}", if insecure { " (plain HTTP, local testing only)" } else { "" }));
     loop {
         let (tcp, peer) = match listener.accept().await {
             Ok(v) => v,
             Err(_) => continue,
         };
+        let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+            drop(tcp);
+            continue;
+        };
         let acceptor = acceptor.clone();
         let gw = gw.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let service = hyper::service::service_fn(move |req| {
                 let gw = gw.clone();
                 async move { Ok::<_, std::convert::Infallible>(gw.handle(req, peer).await) }

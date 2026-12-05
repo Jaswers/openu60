@@ -227,15 +227,21 @@ fn send_direct_ms(port: &str, command: &str, timeout_ms: u64) -> Result<String, 
 }
 
 /// Original implementation, kept as a fallback for ports that reject direct I/O.
+/// Passes port, command, and timeout strictly as positional arguments (`$1`, `$2`, `$3`)
+/// so untrusted AT strings can never be interpreted as shell syntax.
 fn send_shell(port: &str, command: &str, timeout_secs: u64) -> Result<String, String> {
-    let script = format!(
-        "cat {p} & PID=$! ; sleep 0.3 ; echo -e '{cmd}\\r' > {p} ; sleep {t} ; kill $PID 2>/dev/null",
-        p = port,
-        cmd = command,
-        t = timeout_secs
-    );
+    if command.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
+        return Err("AT command contains invalid control characters".into());
+    }
     let output = Command::new("sh")
-        .args(["-c", &script])
+        .args([
+            "-c",
+            "cat \"$1\" & PID=$! ; sleep 0.3 ; printf '%s\\r' \"$2\" > \"$1\" ; sleep \"$3\" ; kill $PID 2>/dev/null",
+            "_",
+            port,
+            command,
+            &timeout_secs.to_string(),
+        ])
         .output()
         .map_err(|e| format!("failed to open port: {e}"))?;
     Ok(String::from_utf8_lossy(&output.stdout).to_string())

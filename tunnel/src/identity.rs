@@ -95,21 +95,28 @@ fn make_cert(pkcs8: &[u8], public: &PubKey) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(unix)]
-fn write_private(path: &Path, data: &[u8]) -> Result<(), String> {
+pub(crate) fn write_private(path: &Path, data: &[u8]) -> Result<(), String> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
     let mut f = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
-        .open(path)
+        .open(&tmp)
         .map_err(|e| format!("write {}: {e}", path.display()))?;
-    f.write_all(data).map_err(|e| format!("write {}: {e}", path.display()))
+    f.write_all(data).map_err(|e| format!("write {}: {e}", path.display()))?;
+    let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+    drop(f);
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("rename {}: {e}", path.display())
+    })
 }
 
 #[cfg(not(unix))]
-fn write_private(path: &Path, data: &[u8]) -> Result<(), String> {
+pub(crate) fn write_private(path: &Path, data: &[u8]) -> Result<(), String> {
     std::fs::write(path, data).map_err(|e| format!("write {}: {e}", path.display()))
 }
 

@@ -161,6 +161,13 @@ pub fn client_config(identity: &Identity, router_key: PubKey) -> Result<quinn::C
     Ok(c)
 }
 
+fn server_transport() -> quinn::TransportConfig {
+    let mut t = transport();
+    t.max_concurrent_bidi_streams(32u32.into());
+    t.max_concurrent_uni_streams(0u32.into());
+    t
+}
+
 pub fn server_config(identity: &Identity) -> Result<quinn::ServerConfig, String> {
     let provider = Arc::new(provider::default_provider());
     let algs = provider.signature_verification_algorithms;
@@ -173,6 +180,6 @@ pub fn server_config(identity: &Identity) -> Result<quinn::ServerConfig, String>
     cfg.alpn_protocols = vec![ALPN.to_vec()];
     let quic = QuicServerConfig::try_from(cfg).map_err(|e| format!("quic server config: {e}"))?;
     let mut s = quinn::ServerConfig::with_crypto(Arc::new(quic));
-    s.transport_config(Arc::new(transport()));
+    s.transport_config(Arc::new(server_transport()));
     Ok(s)
 }

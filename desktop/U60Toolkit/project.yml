@@ -31,7 +31,6 @@ targets:
         LSApplicationCategoryType: public.app-category.utilities
         NSHumanReadableCopyright: OpenU60 · 与中兴通讯无关联
         NSAppTransportSecurity:
-          NSAllowsArbitraryLoads: true
           NSAllowsLocalNetworking: true
         NSLocalNetworkUsageDescription: 需要访问本地网络，登录 U60 Pro 的网页后台来打开 USB 调试。
     settings:

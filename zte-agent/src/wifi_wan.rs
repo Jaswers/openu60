@@ -29,12 +29,51 @@ fn connect_state() -> &'static Mutex<ConnectState> {
     CONNECT.get_or_init(|| Mutex::new(ConnectState::default()))
 }
 
-fn run(args: &[&str], psk: Option<&str>) -> Result<Value, String> {
+fn validate_ssid(ssid: &str) -> Result<(), String> {
+    if ssid.is_empty() || ssid.len() > 32 {
+        return Err("ssid must be 1-32 bytes".into());
+    }
+    if ssid.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
+        return Err("ssid contains invalid control characters".into());
+    }
+    Ok(())
+}
+
+fn validate_psk(psk: &str) -> Result<(), String> {
+    if psk.len() > 64 {
+        return Err("psk must be at most 64 bytes".into());
+    }
+    if psk.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
+        return Err("psk contains invalid control characters".into());
+    }
+    Ok(())
+}
+
+fn validate_bssid(bssid: &str) -> Result<(), String> {
+    if bssid.is_empty() {
+        return Ok(());
+    }
+    let parts: Vec<&str> = bssid.split(':').collect();
+    if parts.len() != 6
+        || !parts
+            .iter()
+            .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err("bssid must be in AA:BB:CC:DD:EE:FF format".into());
+    }
+    Ok(())
+}
+
+fn run(args: &[&str], psk: Option<&str>, allow_lan: Option<bool>) -> Result<Value, String> {
     let mut cmd = Command::new("sh");
     cmd.arg(SCRIPT).args(args);
     cmd.env_remove("WIFI_PSK");
+    cmd.env_remove("WIFI_UPLINK_ALLOW_LAN");
     if let Some(psk) = psk {
         cmd.env("WIFI_PSK", psk);
+    }
+    if let Some(allow) = allow_lan {
+        cmd.env("WIFI_UPLINK_ALLOW_LAN", if allow { "1" } else { "0" });
     }
     let output = cmd.output().map_err(|e| format!("uplink script exec: {e}"))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -54,7 +93,7 @@ fn err(status: u16, e: String) -> (u16, Value) {
 
 /// GET /api/wifi/wan/status
 pub fn status(_state: &AppState) -> (u16, Value) {
-    match run(&["status"], None) {
+    match run(&["status"], None, None) {
         Ok(v) => {
             let ipv4: Vec<String> = v["ip"].as_str().filter(|s| !s.is_empty()).map(|s| vec![s.to_string()]).unwrap_or_default();
             let cs = connect_state().lock().map(|c| c.clone()).unwrap_or_default();
@@ -89,7 +128,7 @@ pub fn status(_state: &AppState) -> (u16, Value) {
 
 /// POST /api/wifi/wan/scan — synchronous on this firmware; results are returned by GET too.
 pub fn scan_start(_state: &AppState) -> (u16, Value) {
-    match run(&["scan"], None) {
+    match run(&["scan"], None, None) {
         Ok(list) => (200, json!({"ok": true, "data": {"networks": list}})),
         Err(e) => err(503, e),
     }
@@ -100,18 +139,25 @@ pub fn scan_results(state: &AppState) -> (u16, Value) {
     scan_start(state)
 }
 
-/// POST /api/wifi/wan/connect — body {"ssid": "...", "psk": "...", "bssid": "optional"}
+/// POST /api/wifi/wan/connect — body {"ssid": "...", "psk": "...", "bssid": "optional", "allow_lan": false}
 pub fn connect(_state: &AppState, body: &[u8]) -> (u16, Value) {
     let parsed: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(_) => return err(400, "invalid JSON".into()),
     };
     let ssid = parsed["ssid"].as_str().unwrap_or("").trim().to_string();
-    if ssid.is_empty() {
-        return err(400, "missing 'ssid'".into());
+    if let Err(e) = validate_ssid(&ssid) {
+        return err(400, e);
     }
     let psk = parsed["psk"].as_str().or_else(|| parsed["password"].as_str()).unwrap_or("").to_string();
-    let bssid = parsed["bssid"].as_str().unwrap_or("").to_string();
+    if let Err(e) = validate_psk(&psk) {
+        return err(400, e);
+    }
+    let bssid = parsed["bssid"].as_str().unwrap_or("").trim().to_string();
+    if let Err(e) = validate_bssid(&bssid) {
+        return err(400, e);
+    }
+    let allow_lan = parsed["allow_lan"].as_bool();
     eprintln!("[wifi-wan] connect ssid={ssid:?}");
     {
         let mut cs = connect_state().lock().unwrap_or_else(|e| e.into_inner());
@@ -127,7 +173,7 @@ pub fn connect(_state: &AppState, body: &[u8]) -> (u16, Value) {
         if !bssid.is_empty() {
             args.push(bssid.as_str());
         }
-        let result = run(&args, if psk.is_empty() { None } else { Some(&psk) });
+        let result = run(&args, if psk.is_empty() { None } else { Some(&psk) }, allow_lan);
         let mut cs = connect_state().lock().unwrap_or_else(|e| e.into_inner());
         cs.in_progress = false;
         cs.last_error = match result {
@@ -155,13 +201,13 @@ pub fn disconnect(_state: &AppState) -> (u16, Value) {
         cs.last_error = None;
         cs.target_ssid.clear();
     }
-    match run(&["disconnect"], None) {
+    match run(&["disconnect"], None, None) {
         Ok(v) => (200, json!({"ok": true, "data": v})),
         Err(e) => err(503, e),
     }
 }
 
-/// PUT /api/wifi/wan/mode — body {"mode": "hotspot"|"client"|"repeater", "ssid", "psk", "bssid"}.
+/// PUT /api/wifi/wan/mode — body {"mode": "hotspot"|"client"|"repeater", "ssid", "psk", "bssid", "allow_lan"}.
 /// hotspot: uplink off, both hotspot radios on. client: join the Wi-Fi, then (20 s later)
 /// turn the hotspot off. repeater: join the Wi-Fi and keep the hotspot on the other band.
 pub fn mode_set(_state: &AppState, body: &[u8]) -> (u16, Value) {
@@ -175,12 +221,21 @@ pub fn mode_set(_state: &AppState, body: &[u8]) -> (u16, Value) {
     }
     let ssid = parsed["ssid"].as_str().unwrap_or("").trim().to_string();
     let psk = parsed["psk"].as_str().or_else(|| parsed["password"].as_str()).unwrap_or("").to_string();
-    let bssid = parsed["bssid"].as_str().unwrap_or("").to_string();
-    if mode != "hotspot" && ssid.is_empty() {
-        return err(400, "missing 'ssid'".into());
+    let bssid = parsed["bssid"].as_str().unwrap_or("").trim().to_string();
+    let allow_lan = parsed["allow_lan"].as_bool();
+    if mode != "hotspot" {
+        if let Err(e) = validate_ssid(&ssid) {
+            return err(400, e);
+        }
+        if let Err(e) = validate_psk(&psk) {
+            return err(400, e);
+        }
+        if let Err(e) = validate_bssid(&bssid) {
+            return err(400, e);
+        }
     }
     if mode == "hotspot" {
-        return match run(&["mode", "hotspot"], None) {
+        return match run(&["mode", "hotspot"], None, None) {
             Ok(v) => (200, json!({"ok": true, "data": v})),
             Err(e) => err(503, e),
         };
@@ -200,7 +255,7 @@ pub fn mode_set(_state: &AppState, body: &[u8]) -> (u16, Value) {
         if !bssid.is_empty() {
             args.push(bssid.as_str());
         }
-        let result = run(&args, if psk.is_empty() { None } else { Some(&psk) });
+        let result = run(&args, if psk.is_empty() { None } else { Some(&psk) }, allow_lan);
         let mut cs = connect_state().lock().unwrap_or_else(|e| e.into_inner());
         cs.in_progress = false;
         cs.last_error = match result {
@@ -301,7 +356,7 @@ pub fn start_guard() {
                 continue;
             }
             busy_checks = 0;
-            let Ok(v) = run(&["status"], None) else { continue };
+            let Ok(v) = run(&["status"], None, None) else { continue };
             let mode = v["mode"].as_str().unwrap_or("hotspot");
             let up = v["up"].as_bool().unwrap_or(false);
             let state = v["state"].as_str().unwrap_or("");
@@ -317,11 +372,11 @@ pub fn start_guard() {
                 }
                 // On its own thread, so this loop keeps watching and can kill it if it hangs.
                 let spawned = crate::system::try_spawn_named("wifi-uplink-restore", || {
-                    let result = run(&["restore"], None);
+                    let result = run(&["restore"], None, None);
                     if let Ok(mut cs) = connect_state().lock() {
                         cs.in_progress = false;
                     }
-                    match run(&["status"], None) {
+                    match run(&["status"], None, None) {
                         Ok(s) if s["up"].as_bool().unwrap_or(false) => eprintln!("[wifi-wan] uplink restored"),
                         _ => eprintln!("[wifi-wan] restore did not bring the uplink up: {:?}", result.err()),
                     }
@@ -338,7 +393,7 @@ pub fn start_guard() {
 
 #[cfg(test)]
 mod guard_tests {
-    use super::checks_before_restore;
+    use super::{checks_before_restore, validate_bssid, validate_psk, validate_ssid};
 
     #[test]
     fn a_scan_that_never_ends_is_restored_too() {
@@ -346,5 +401,26 @@ mod guard_tests {
         assert_eq!(checks_before_restore(""), 2);
         assert_eq!(checks_before_restore("SCANNING"), 6);
         assert_eq!(checks_before_restore("COMPLETED"), 6); // joined but no IP
+    }
+
+    #[test]
+    fn validates_ssid_psk_and_bssid() {
+        assert!(validate_ssid("Home-5G").is_ok());
+        assert!(validate_ssid("").is_err());
+        assert!(validate_ssid(&"a".repeat(33)).is_err());
+        assert!(validate_ssid("evil\"\nopensc_engine_path=/tmp/x.so").is_err());
+        assert!(validate_ssid("bad\rname").is_err());
+
+        assert!(validate_psk("").is_ok());
+        assert!(validate_psk("s3cr3t!passphrase").is_ok());
+        assert!(validate_psk("line1\nline2").is_err());
+        assert!(validate_psk(&"p".repeat(65)).is_err());
+
+        assert!(validate_bssid("").is_ok());
+        assert!(validate_bssid("aa:bb:cc:dd:ee:ff").is_ok());
+        assert!(validate_bssid("AA:BB:CC:DD:EE:FF").is_ok());
+        assert!(validate_bssid("-e foo").is_err());
+        assert!(validate_bssid("aa:bb:cc:dd:ee:zz").is_err());
+        assert!(validate_bssid("aa:bb:cc:dd:ee:ff\nfoo=bar").is_err());
     }
 }

@@ -30,10 +30,10 @@ pub fn at_send(state: &AppState, body: &[u8]) -> (u16, Value) {
         .max(1)
         .min(30);
 
-    // Sanitize: strip shell-dangerous characters
+    // Sanitize: strip shell-dangerous and control characters (including CR/LF/NUL)
     let sanitized: String = command
         .chars()
-        .filter(|c| !matches!(c, '\'' | '`' | '$' | ';' | '|' | '&'))
+        .filter(|c| !c.is_control() && !matches!(c, '\'' | '`' | '$' | ';' | '|' | '&'))
         .collect();
 
     if sanitized.is_empty() {
