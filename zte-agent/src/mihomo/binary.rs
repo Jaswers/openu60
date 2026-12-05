@@ -185,7 +185,7 @@ pub fn version_of(path: &str) -> Result<String, String> {
 pub fn test_config(runtime_path: &str) -> Result<(), String> {
     let mut cmd = Command::new(config::BIN_PATH);
     cmd.args(["-t", "-d", config::BASE_DIR, "-f", runtime_path]);
-    let out = run_with_timeout(cmd, 20)?;
+    let out = run_with_timeout(cmd, 30)?;
     if out.status.success() {
         Ok(())
     } else {
@@ -232,6 +232,8 @@ pub fn install_from_path(src: &str, source: &str) -> Result<InstalledBinary, Str
         return Err(format!("binary size {size} is outside the allowed range"));
     }
     validate_elf(src)?;
+    fs::set_permissions(src, fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("chmod {src}: {e}"))?;
     let version = version_of(src)?;
     let sha256 = sha256_file(src)?;
     config::ensure_dirs()?;

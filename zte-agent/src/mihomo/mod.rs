@@ -122,6 +122,39 @@ impl MihomoManager {
         if !Path::new(config::CONFIG_PATH).exists() {
             let _ = config::write_user_config(&config::default_config());
         }
+        // Backfill version/checksum metadata when the binary was placed on disk manually.
+        if binary::installed()
+            && (settings.installed_version.is_none() || settings.binary_sha256.is_none())
+        {
+            let mut changed = false;
+            if settings.installed_version.is_none() {
+                if let Ok(v) = binary::version_of(config::BIN_PATH) {
+                    settings.installed_version = Some(v);
+                    changed = true;
+                }
+            }
+            if settings.binary_sha256.is_none() {
+                if let Ok(h) = binary::sha256_file(config::BIN_PATH) {
+                    settings.binary_sha256 = Some(h);
+                    changed = true;
+                }
+            }
+            if settings.binary_size.is_none() {
+                if let Ok(m) = fs::metadata(config::BIN_PATH) {
+                    settings.binary_size = Some(m.len());
+                    changed = true;
+                }
+            }
+            if changed {
+                if settings.installed_at.is_none() {
+                    settings.installed_at = Some(config::unix_now());
+                }
+                if settings.install_source.is_none() {
+                    settings.install_source = Some("local".to_string());
+                }
+                let _ = config::save(&settings);
+            }
+        }
         let _ = network::write_panic_script();
         let config_valid = false;
         let initial_error = settings.last_error.clone();
@@ -248,8 +281,8 @@ impl MihomoManager {
             "network": {
                 "lan_interfaces": lans,
                 "dns_override": dns_active || network::dns_override_active(),
-                "quic_blocked": settings.block_quic && mode == Some(Mode::Redirect),
-                "ipv6_blocked": settings.block_ipv6 && mode == Some(Mode::Redirect),
+                "quic_blocked": settings.block_quic && matches!(mode, Some(Mode::Tun | Mode::Redirect)),
+                "ipv6_blocked": settings.block_ipv6 && matches!(mode, Some(Mode::Tun | Mode::Redirect)),
             },
             "effective": effective.map(|e| json!({
                 "mixed_port": e.mixed_port,
@@ -646,6 +679,21 @@ impl MihomoManager {
             return Err(e);
         }
 
+        if mode != Mode::Direct {
+            network::disable_ipa_offload();
+        }
+
+        if mode == Mode::Tun {
+            let lans = network::lan_from_settings(settings);
+            if let Err(e) = network::apply_tun_forward(&lans, settings.block_quic, settings.block_ipv6) {
+                self.stop_process_only();
+                self.cleanup_network(mode, Some(effective), settings);
+                let _ = fs::remove_file(config::PENDING_PATH);
+                self.set_error(&e);
+                return Err(e);
+            }
+        }
+
         if mode == Mode::Redirect {
             let lans = network::lan_from_settings(settings);
             if let Err(e) = network::apply_redirect(
@@ -740,7 +788,7 @@ impl MihomoManager {
     }
 
     fn wait_for_controller(&self, settings: &MihomoSettings) -> Result<(), String> {
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
             if controller::version(settings.controller_port, &settings.controller_secret).is_ok() {
                 return Ok(());
@@ -750,7 +798,7 @@ impl MihomoManager {
             }
             thread::sleep(Duration::from_millis(500));
         }
-        Err("mihomo controller did not become ready within 20s".to_string())
+        Err("mihomo controller did not become ready within 30s".to_string())
     }
 
     fn wait_for_health(
@@ -759,7 +807,9 @@ impl MihomoManager {
         mode: Mode,
         effective: &EffectiveConfig,
     ) -> Result<(), String> {
-        let deadline = Instant::now() + Duration::from_secs(12);
+        // Large text YAML rule-providers (e.g. 300k+ rules) parse asynchronously after
+        // the controller comes up, returning 502 on the mixed port for ~15-30s on ARM.
+        let deadline = Instant::now() + Duration::from_secs(60);
         let mut last_error = String::new();
         while Instant::now() < deadline {
             match self.health(settings, mode, effective) {
@@ -769,7 +819,7 @@ impl MihomoManager {
             if !self.process_alive() {
                 return Err("mihomo exited during the health check".to_string());
             }
-            thread::sleep(Duration::from_millis(500));
+            thread::sleep(Duration::from_secs(1));
         }
         Err(format!("health check failed: {last_error}"))
     }
@@ -796,10 +846,19 @@ impl MihomoManager {
                 effective.mixed_port
             ));
         }
+        if mode != Mode::Direct && !network::ipa_offload_disabled() {
+            // Wi-Fi reloads on Snapdragon X75 re-enable IPA HW offload; keep SW path active.
+            network::disable_ipa_offload();
+        }
         match mode {
             Mode::Tun => {
                 if !network::tun_exists() {
                     return Err("mihomo0 TUN interface is missing".to_string());
+                }
+                if !network::tun_forward_present() {
+                    // OpenWrt fw3 reloads flush FORWARD; restore MIHOMO_TUN automatically.
+                    let lans = network::lan_from_settings(settings);
+                    let _ = network::apply_tun_forward(&lans, settings.block_quic, settings.block_ipv6);
                 }
             }
             Mode::Redirect => {
@@ -861,6 +920,7 @@ impl MihomoManager {
             }
             network::cleanup_redirect(&network::lan_from_settings(&settings));
             network::cleanup_tun(None, None);
+            network::enable_ipa_offload();
         }
         Ok(())
     }
@@ -889,10 +949,12 @@ impl MihomoManager {
                     .map(|e| (e.tun_table_index, e.tun_rule_index))
                     .unwrap_or((None, None));
                 network::cleanup_tun(table, rule);
+                network::enable_ipa_offload();
             }
             Mode::Redirect => {
                 let _ = network::disable_dns();
                 network::cleanup_redirect(&lans);
+                network::enable_ipa_offload();
             }
         }
     }
@@ -967,6 +1029,7 @@ impl MihomoManager {
                 }
             } else {
                 self.stop_orphan();
+                network::enable_ipa_offload();
             }
         } else if settings.desired_running {
             if !self.adopt_existing(&settings) {
@@ -1170,6 +1233,9 @@ impl MihomoManager {
 
             if last_health.elapsed() >= Duration::from_secs(30) {
                 last_health = Instant::now();
+                if Path::new(config::PENDING_PATH).exists() {
+                    continue;
+                }
                 let (running, mode, effective, settings) = {
                     let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     (

@@ -348,16 +348,26 @@ pub fn build_runtime(
             set_bool(tun, "auto-redirect", true);
             set_bool(tun, "auto-detect-interface", true);
             set_if_missing(tun, "device", YamlValue::from("mihomo0"));
+            // Match cellular rmnet_data0 MTU (1400) to avoid PMTU blackholing on 5G/LTE.
+            set_if_missing(tun, "mtu", YamlValue::from(1400u64));
             set_if_missing(tun, "iproute2-table-index", YamlValue::from(2022u64));
             set_if_missing(tun, "iproute2-rule-index", YamlValue::from(9000u64));
             merge_sequence(tun, "dns-hijack", &["any:53"]);
             merge_sequence(tun, "route-exclude-address", PRIVATE_ROUTES);
+            if settings.block_ipv6 {
+                set_bool(root, "ipv6", false);
+            }
+            apply_sniffer(root)?;
             apply_dns(root, settings, true)?;
         }
         Mode::Redirect => {
             let tun = ensure_map(root, "tun")?;
             set_bool(tun, "enable", false);
             set_if_missing(root, "redir-port", YamlValue::from(settings.redir_port));
+            if settings.block_ipv6 {
+                set_bool(root, "ipv6", false);
+            }
+            apply_sniffer(root)?;
             apply_dns(root, settings, true)?;
         }
     }
@@ -366,6 +376,25 @@ pub fn build_runtime(
         serde_yaml_ng::to_string(&value).map_err(|e| format!("serialize runtime YAML: {e}"))?;
     let effective = extract_effective(&value, settings);
     Ok((text, effective))
+}
+
+fn apply_sniffer(root: &mut Mapping) -> Result<(), String> {
+    if root.contains_key(&key("sniffer")) {
+        return Ok(());
+    }
+    let mut http = Mapping::new();
+    http.insert(key("ports"), string_seq(&["80", "8080-8880"]));
+    let mut tls = Mapping::new();
+    tls.insert(key("ports"), string_seq(&["443", "8443"]));
+    let mut sniff = Mapping::new();
+    sniff.insert(key("HTTP"), YamlValue::Mapping(http));
+    sniff.insert(key("TLS"), YamlValue::Mapping(tls));
+    let mut sniffer = Mapping::new();
+    sniffer.insert(key("enable"), YamlValue::Bool(true));
+    sniffer.insert(key("parse-pure-ip"), YamlValue::Bool(true));
+    sniffer.insert(key("sniff"), YamlValue::Mapping(sniff));
+    root.insert(key("sniffer"), YamlValue::Mapping(sniffer));
+    Ok(())
 }
 
 fn apply_dns(
@@ -379,6 +408,9 @@ fn apply_dns(
         set_string(dns, "listen", &format!("127.0.0.1:{}", settings.dns_port));
         set_if_missing(dns, "enhanced-mode", YamlValue::from("fake-ip"));
         set_if_missing(dns, "fake-ip-range", YamlValue::from("198.18.0.1/16"));
+        if settings.block_ipv6 {
+            set_bool(dns, "ipv6", false);
+        }
     }
     set_if_missing(
         dns,

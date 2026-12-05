@@ -11,6 +11,7 @@ use super::config;
 use crate::ubus;
 
 pub const TUN_NAME: &str = "mihomo0";
+pub const TUN_CHAIN: &str = "MIHOMO_TUN";
 pub const REDIR_CHAIN: &str = "MIHOMO_REDIR";
 pub const QUIC_CHAIN: &str = "MIHOMO_QUIC";
 pub const IPV6_CHAIN: &str = "MIHOMO6";
@@ -641,12 +642,132 @@ pub fn tun_exists() -> bool {
         .unwrap_or(false)
 }
 
-pub fn cleanup_tun(table_index: Option<i32>, rule_index: Option<i32>) {
-    try_run("ip", &["link", "del", TUN_NAME]);
-    if let Some(table) = table_index {
+/// Qualcomm Snapdragon X75 routers run `ipacm` in HW offload mode (`ipa_threshold=32`),
+/// which hijacks LAN<->WAN flows into hardware NAT after 32 packets and bypasses Linux
+/// netfilter/mihomo mid-stream, stalling video/image downloads across all apps.
+/// Setting `zwrt_router.other.ipa_disable=1` in RAM (no `uci commit`) prevents Wi-Fi
+/// reload hooks from flipping `ipacm` back to HW while leaving cold boots untouched.
+pub fn disable_ipa_offload() {
+    if Path::new("/sbin/ipacm_switch.sh").exists() {
+        try_run("uci", &["set", "zwrt_router.other.ipa_disable=1"]);
+        try_run("/sbin/ipacm_switch.sh", &["off"]);
+    }
+}
+
+pub fn enable_ipa_offload() {
+    if Path::new("/sbin/ipacm_switch.sh").exists() {
+        try_run("uci", &["-q", "delete", "zwrt_router.other.ipa_disable"]);
+        if fs::read_to_string("/etc/config/zwrt_router")
+            .map(|s| s.contains("ipa_disable"))
+            .unwrap_or(false)
+        {
+            try_run("uci", &["commit", "zwrt_router"]);
+        }
+        try_run("/sbin/ipacm_switch.sh", &["on"]);
+    }
+}
+
+pub fn ipa_offload_disabled() -> bool {
+    if !Path::new("/sbin/ipacm_switch.sh").exists() {
+        return true;
+    }
+    let uci_is_one = |key: &str| {
+        Command::new("uci")
+            .args(["-q", "get", key])
+            .output()
+            .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "1")
+            .unwrap_or(false)
+    };
+    uci_is_one("zwrt_router.tmp_router.close_ipa_acce")
+        && uci_is_one("zwrt_router.other.ipa_disable")
+}
+
+/// Allow LAN <-> mihomo0 forwarding through OpenWrt's fw3 filter/FORWARD chain,
+/// and enforce optional QUIC/IPv6 blocking in TUN mode just like Redirect mode.
+pub fn tun_forward_plan(
+    lans: &[String],
+    block_quic: bool,
+    block_ipv6: bool,
+) -> Vec<FirewallCommand> {
+    let mut plan = Vec::new();
+    for tool in ["iptables", "ip6tables"] {
+        plan.push(FirewallCommand::new(tool, &["-w", "5", "-t", "filter", "-N", TUN_CHAIN]));
+        plan.push(FirewallCommand::new(tool, &["-w", "5", "-t", "filter", "-F", TUN_CHAIN]));
+        if tool == "ip6tables" && block_ipv6 {
+            for lan in lans {
+                plan.push(FirewallCommand::owned(
+                    tool,
+                    vec![
+                        "-w".into(),
+                        "5".into(),
+                        "-t".into(),
+                        "filter".into(),
+                        "-A".into(),
+                        TUN_CHAIN.into(),
+                        "-i".into(),
+                        lan.clone(),
+                        "-j".into(),
+                        "REJECT".into(),
+                    ],
+                ));
+            }
+        } else if block_quic {
+            for lan in lans {
+                plan.push(FirewallCommand::owned(
+                    tool,
+                    vec![
+                        "-w".into(),
+                        "5".into(),
+                        "-t".into(),
+                        "filter".into(),
+                        "-A".into(),
+                        TUN_CHAIN.into(),
+                        "-i".into(),
+                        lan.clone(),
+                        "-p".into(),
+                        "udp".into(),
+                        "--dport".into(),
+                        "443".into(),
+                        "-j".into(),
+                        "REJECT".into(),
+                    ],
+                ));
+            }
+        }
+        plan.push(FirewallCommand::new(
+            tool,
+            &["-w", "5", "-t", "filter", "-A", TUN_CHAIN, "-o", TUN_NAME, "-j", "ACCEPT"],
+        ));
+        plan.push(FirewallCommand::new(
+            tool,
+            &["-w", "5", "-t", "filter", "-A", TUN_CHAIN, "-i", TUN_NAME, "-j", "ACCEPT"],
+        ));
+        plan.push(FirewallCommand::new(
+            tool,
+            &["-w", "5", "-t", "filter", "-I", "FORWARD", "1", "-j", TUN_CHAIN],
+        ));
+    }
+    plan
+}
+
+pub fn apply_tun_forward(
+    lans: &[String],
+    block_quic: bool,
+    block_ipv6: bool,
+) -> Result<(), String> {
+    cleanup_tun_forward();
+    if let Err(e) = run_plan(&tun_forward_plan(lans, block_quic, block_ipv6)) {
+        cleanup_tun_forward();
+        return Err(e);
+    }
+    Ok(())
+}
+
+pub fn cleanup_tun_forward() {
+    for tool in ["iptables", "ip6tables"] {
         for _ in 0..8 {
-            let ok = Command::new("ip")
-                .args(["rule", "del", "table", &table.to_string()])
+            let ok = Command::new(tool)
+                .args(["-w", "5", "-t", "filter", "-D", "FORWARD", "-j", TUN_CHAIN])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status()
@@ -656,12 +777,49 @@ pub fn cleanup_tun(table_index: Option<i32>, rule_index: Option<i32>) {
                 break;
             }
         }
+        try_run(tool, &["-w", "5", "-t", "filter", "-F", TUN_CHAIN]);
+        try_run(tool, &["-w", "5", "-t", "filter", "-X", TUN_CHAIN]);
+    }
+}
+
+pub fn tun_forward_present() -> bool {
+    ["iptables", "ip6tables"].iter().all(|tool| {
+        Command::new(tool)
+            .args(["-w", "5", "-t", "filter", "-C", "FORWARD", "-j", TUN_CHAIN])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    })
+}
+
+pub fn cleanup_tun(table_index: Option<i32>, rule_index: Option<i32>) {
+    cleanup_tun_forward();
+    try_run("ip", &["link", "del", TUN_NAME]);
+    if let Some(table) = table_index {
+        for flag in ["-4", "-6"] {
+            for _ in 0..8 {
+                let ok = Command::new("ip")
+                    .args([flag, "rule", "del", "table", &table.to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if !ok {
+                    break;
+                }
+            }
+        }
     }
     if let Some(rule) = rule_index {
         // A rule may have been installed by mihomo with a fixed priority;
         // deleting by priority is best-effort and harmless when absent.
-        for priority in [rule, rule + 1, rule + 2] {
-            try_run("ip", &["rule", "del", "pref", &priority.to_string()]);
+        for flag in ["-4", "-6"] {
+            for priority in [rule, rule + 1, rule + 2] {
+                try_run("ip", &[flag, "rule", "del", "pref", &priority.to_string()]);
+            }
         }
     }
     try_run("nft", &["delete", "table", "inet", "mihomo"]);
@@ -685,7 +843,9 @@ for IF in $(ls /sys/class/net 2>/dev/null | grep '^br-'); do
   iptables -w 5 -t filter -D FORWARD -i "$IF" -j MIHOMO_QUIC 2>/dev/null
   ip6tables -w 5 -t filter -D FORWARD -i "$IF" -j MIHOMO6 2>/dev/null
 done
-for C in MIHOMO_REDIR MIHOMO_QUIC MIHOMO6; do
+iptables -w 5 -t filter -D FORWARD -j MIHOMO_TUN 2>/dev/null
+ip6tables -w 5 -t filter -D FORWARD -j MIHOMO_TUN 2>/dev/null
+for C in MIHOMO_REDIR MIHOMO_QUIC MIHOMO6 MIHOMO_TUN; do
   iptables -w 5 -t nat -F "$C" 2>/dev/null
   iptables -w 5 -t nat -X "$C" 2>/dev/null
   iptables -w 5 -t filter -F "$C" 2>/dev/null
@@ -700,7 +860,8 @@ rm -f /tmp/dnsmasq.d/mihomo.conf
 
 ip link del mihomo0 2>/dev/null
 nft delete table inet mihomo 2>/dev/null
-for T in 2022; do ip rule del table $T 2>/dev/null; done
+for T in 2022; do ip rule del table $T 2>/dev/null; ip -6 rule del table $T 2>/dev/null; done
+[ -x /sbin/ipacm_switch.sh ] && { uci -q delete zwrt_router.other.ipa_disable 2>/dev/null; grep -q ipa_disable /etc/config/zwrt_router 2>/dev/null && uci commit zwrt_router 2>/dev/null; /sbin/ipacm_switch.sh on 2>/dev/null; }
 rm -f /data/mihomo/state/pending
 touch /data/mihomo/state/safe_mode
 echo "mihomo stopped, network rules removed, safe mode set"
@@ -756,5 +917,28 @@ mod tests {
         let ancount = u16::from_be_bytes([response[6], response[7]]);
         assert_eq!(id, 0x1234);
         assert!(flags & 0x8000 != 0 && flags & 0x000f == 0 && ancount > 0);
+    }
+
+    #[test]
+    fn tun_forward_plan_allows_v4_and_v6_mihomo0() {
+        let lans = vec!["br-lan".to_string()];
+        let plan = tun_forward_plan(&lans, true, true);
+        for tool in ["iptables", "ip6tables"] {
+            assert!(plan.iter().any(|c| {
+                c.program == tool && c.args.join(" ") == "-w 5 -t filter -A MIHOMO_TUN -o mihomo0 -j ACCEPT"
+            }));
+            assert!(plan.iter().any(|c| {
+                c.program == tool && c.args.join(" ") == "-w 5 -t filter -A MIHOMO_TUN -i mihomo0 -j ACCEPT"
+            }));
+            assert!(plan.iter().any(|c| {
+                c.program == tool && c.args.join(" ") == "-w 5 -t filter -I FORWARD 1 -j MIHOMO_TUN"
+            }));
+        }
+        assert!(plan.iter().any(|c| {
+            c.program == "iptables" && c.args.join(" ").contains("-i br-lan -p udp --dport 443 -j REJECT")
+        }));
+        assert!(plan.iter().any(|c| {
+            c.program == "ip6tables" && c.args.join(" ").contains("-i br-lan -j REJECT")
+        }));
     }
 }
