@@ -340,6 +340,7 @@ impl AdBlock {
             "active": self.active() && std::path::Path::new(CONF_DNSMASQ).exists(),
             "paused_until": if c.paused_until > now() { c.paused_until } else { 0 },
             "allow": c.allow,
+            "sources": c.sources,
             "list": {"domains": m.domains, "updated_at": m.updated_at, "source": m.source, "updating": *self.updating.lock().unwrap()},
             "stats": {
                 "queries_24h": queries,

@@ -18,6 +18,7 @@ import {
   Sun,
   Moon,
   Waypoints,
+  ShieldBan,
   Globe,
 } from 'lucide-react'
 import { clearToken, setUnauthorizedHandler } from '../lib/api'
@@ -36,6 +37,7 @@ const NAV = [
   { to: '/device', label: '设备管理', icon: <Settings2 size={17} /> },
   { to: '/tools', label: '工具箱', icon: <Wrench size={17} /> },
   { to: '/mihomo', label: 'Mihomo', icon: <Waypoints size={17} /> },
+  { to: '/adblock', label: '广告拦截', icon: <ShieldBan size={17} /> },
   { to: '/tailscale', label: 'Tailscale', icon: <Globe size={17} /> },
 ]
 
